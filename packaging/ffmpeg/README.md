@@ -9,14 +9,16 @@ install. Source builds do not include it automatically.
   static binaries with `--disable-gpl --disable-nonfree`, lipos them, and writes
   them to `packaging/ffmpeg/bin/`. `make-app.sh` copies them into
   `Photo Roulette.app/Contents/MacOS/`.
-- **Windows:** `fetch-windows.ps1` downloads a pinned BtbN LGPL shared build,
-  verifies its SHA-256, and copies `ffmpeg.exe`, `ffprobe.exe`, the DLLs, and the
-  license into `packaging/windows/ffmpeg/`. The Inno Setup installer includes
-  them next to the app.
-- **Linux:** `fetch-linux.sh` downloads a pinned BtbN LGPL shared build, verifies
-  its SHA-256, and prepares `packaging/linux/ffmpeg/`. The `.deb` installs the
-  binaries and shared libraries under `/usr/lib/photo-roulette/`; the portable
-  tarball keeps them in a `ffmpeg/` subfolder.
+- **Windows:** `fetch-windows.ps1` downloads FFmpeg 9.1 from a pinned BtbN
+  autobuild release (`autobuild-2026-12-13-12-49`), verifies its SHA-256, and
+  copies `ffmpeg.exe`, `ffprobe.exe`, the DLLs, and the license into
+  `packaging/windows/ffmpeg/`. The Inno Setup installer includes them next to
+  the app.
+- **Linux:** `fetch-linux.sh` downloads FFmpeg 9.1 from the same pinned BtbN
+  autobuild release, verifies its SHA-256, and prepares
+  `packaging/linux/ffmpeg/`. The `.deb` installs the binaries and shared
+  libraries under `/usr/lib/photo-roulette/`; the portable tarball keeps them in
+  a `ffmpeg/` subfolder.
 - The app searches next to its executable, in a `ffmpeg/` subfolder, in
   `/usr/lib/photo-roulette/`, and on `PATH`, so bundled and external copies both
   work.

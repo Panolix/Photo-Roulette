@@ -15,7 +15,8 @@ packages.
   `packaging/ffmpeg/fetch-windows.ps1` and `packaging/ffmpeg/fetch-linux.sh`,
   verified by SHA-256.
 - Distribution: bundled in release packages (not in source builds).
-- Source: <https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz> and
+- Source: <https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz> (macOS),
+  <https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz> (Windows/Linux), and
   <https://github.com/BtbN/FFmpeg-Builds>.
 - License text and exact source/build info are bundled as
   `FFMPEG-LICENSE.txt` and `FFMPEG-SOURCE.txt`.

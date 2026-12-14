@@ -3,9 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-VERSION="9.0"
-URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n${VERSION}-latest-linux64-lgpl-shared-${VERSION}.tar.xz"
-SHA256="da868ed6eae906e5063ab7def1c5ea5f0c7a9118f8dcddc8190e24f830b4c1db"
+VERSION="9.1"
+RELEASE_TAG="autobuild-2026-12-13-12-49"
+ASSET="ffmpeg-n9.1-34-g0cad0744d7-linux64-lgpl-shared-9.1.tar.xz"
+URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${RELEASE_TAG}/${ASSET}"
+SHA256="77fe692a5c1c86316ef7beb8dc9d4e67dcf42d459fc86fcdd264cf92004e9692"
 DEST="${1:-packaging/linux/ffmpeg}"
 
 TMP="$(mktemp -d)"
@@ -33,6 +35,7 @@ cp "$ROOT/LICENSE.txt" "$DEST/LICENSE.txt"
 cat > "$DEST/SOURCE.txt" <<EOF
 FFmpeg $VERSION (LGPL shared build)
 Built by BtbN/FFmpeg-Builds: https://github.com/BtbN/FFmpeg-Builds
+Release: $RELEASE_TAG
 Source: https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz
 Download: $URL
 SHA-256: $SHA256

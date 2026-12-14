@@ -10,6 +10,7 @@
 - Added `THIRD_PARTY_LICENSES.md` and removed the redundant FFmpeg recommendation from the Linux `.deb`.
 - README now has an Installation section with unsigned Windows SmartScreen and macOS Gatekeeper notes, canonical artifact/checksum names, FFmpeg bundling build commands, CLI flag documentation, and minor accuracy fixes.
 - Release workflow verifies the release tag matches `Cargo.toml`, `Cargo.lock`, and the Inno Setup script version.
+- Windows and Linux FFmpeg fetches now pin the immutable BtbN `autobuild-2026-12-13-12-49` FFmpeg 9.1 LGPL assets (the rolling `latest` 9.0 asset was removed upstream).
 
 ## 1.1.1 - 2026-11-25
 
