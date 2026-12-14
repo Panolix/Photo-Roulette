@@ -1,10 +1,11 @@
 #define MyAppName "Photo Roulette"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.1"
+  #define MyAppVersion "1.1.2"
 #endif
 #define MyAppPublisher "Panagiotis Smponias"
-#define MyAppURL "https://github.com/Panolix/Photo-Roulette"
+#define MyAppURL "https://github.com/Panolix/Photo-Roulette/releases"
 #define MyAppExeName "photo-roulette.exe"
+#define MyAppCopyright "Copyright © 2026 Panagiotis Smponias. Licensed under CC BY-NC-SA 4.0."
 #define ProjectRoot "..\.."
 
 [Setup]
@@ -15,13 +16,14 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
-AppUpdatesURL={#MyAppURL}/releases
+AppUpdatesURL={#MyAppURL}
+AppCopyright={#MyAppCopyright}
 DefaultDirName={localappdata}\Programs\Photo Roulette
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#ProjectRoot}\dist
-OutputBaseFilename=Photo-Roulette-Setup-{#MyAppVersion}
+OutputBaseFilename=Photo-Roulette-{#MyAppVersion}-windows-x64-setup
 SetupIconFile={#ProjectRoot}\assets\PhotoRoulette.ico
 UninstallDisplayIcon={app}\PhotoRoulette.ico
 Compression=lzma2/ultra64
@@ -30,8 +32,14 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 VersionInfoVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName}
+VersionInfoCopyright={#MyAppCopyright}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
 LicenseFile={#ProjectRoot}\LICENSE
-InfoBeforeFile={#ProjectRoot}\packaging\windows\BEFORE-INSTALL.txt
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -57,14 +65,25 @@ Source: "{#ProjectRoot}\packaging\windows\ffmpeg\LICENSE.txt"; DestDir: "{app}\l
 #if FileExists(AddBackslash(SourcePath) + "ffmpeg\SOURCE.txt")
 Source: "{#ProjectRoot}\packaging\windows\ffmpeg\SOURCE.txt"; DestDir: "{app}\licenses"; DestName: "FFMPEG-SOURCE.txt"; Flags: ignoreversion
 #endif
-Source: "{#ProjectRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ProjectRoot}\COMMERCIAL.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ProjectRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ProjectRoot}\CLA.md"; DestDir: "{app}"; Flags: ignoreversion
+
+; Documentation and license texts.
+Source: "{#ProjectRoot}\README.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ProjectRoot}\COMMERCIAL.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ProjectRoot}\NOTICE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ProjectRoot}\CLA.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ProjectRoot}\THIRD_PARTY_LICENSES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ProjectRoot}\assets\fonts\OFL-ArchivoBlack.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ProjectRoot}\assets\fonts\OFL-SpaceGrotesk.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ProjectRoot}\assets\icons\LICENSE-bootstrap-icons.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+
+[InstallDelete]
+; Remove legacy <=1.1.1 root copies of documentation now installed under licenses\.
+Type: files; Name: "{app}\README.md"
+Type: files; Name: "{app}\LICENSE"
+Type: files; Name: "{app}\COMMERCIAL.md"
+Type: files; Name: "{app}\NOTICE"
+Type: files; Name: "{app}\CLA.md"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\PhotoRoulette.ico"
@@ -76,3 +95,40 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: no
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\licenses"
+
+[Code]
+function StopAppProcesses(const AppDir: string): Boolean;
+var
+  PowerShell, Script, Dir: string;
+  ResultCode: Integer;
+begin
+  Result := True;
+  if not DirExists(AppDir) then
+    Exit;
+
+  PowerShell := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    Exit;
+
+  Dir := AddBackslash(AppDir);
+  StringChangeEx(Dir, '''', '''''', True);
+  Script :=
+    '$dir = ''' + Dir + '''; ' +
+    'Get-Process -Name ''photo-roulette'',''ffmpeg'',''ffprobe'' -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }; ' +
+    'Start-Sleep -Milliseconds 300';
+  Exec(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  StopAppProcesses(ExpandConstant('{app}'));
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopAppProcesses(ExpandConstant('{app}'));
+  Result := True;
+end;

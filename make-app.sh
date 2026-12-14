@@ -49,6 +49,7 @@ cp LICENSE "$APP/Contents/Resources/licenses/LICENSE.txt"
 cp COMMERCIAL.md "$APP/Contents/Resources/licenses/COMMERCIAL.md"
 cp NOTICE "$APP/Contents/Resources/licenses/NOTICE.md"
 cp CLA.md "$APP/Contents/Resources/licenses/CLA.md"
+cp THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -82,7 +83,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2026 Panagiotis Smponias. Non-commercial use under CC BY-NC-SA 4.0.</string>
+    <string>Copyright © 2026 Panagiotis Smponias. Licensed under CC BY-NC-SA 4.0.</string>
 </dict>
 </plist>
 PLIST

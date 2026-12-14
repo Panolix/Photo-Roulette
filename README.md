@@ -1,7 +1,7 @@
 # Photo Roulette
 
 <p align="center">
-  <img src="assets/PhotoRoulette-256.png?v=1.1.1" width="128" alt="Photo Roulette icon">
+  <img src="assets/PhotoRoulette-256.png?v=1.1.2" width="128" alt="Photo Roulette icon">
 </p>
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](https://github.com/Panolix/Photo-Roulette/releases)
@@ -40,20 +40,48 @@ Everything stays local. No account, cloud service, upload, or tracking.
 - Handles EXIF rotation, large images, transparency, HEIC/AVIF, and many video formats.
 - No repeats are based on file paths; make sure your folder doesn't contain duplicate copies.
 
-## Download
+## Installation
 
 Grab a build from the [latest release](https://github.com/Panolix/Photo-Roulette/releases/latest).
+Each release also publishes `SHA256SUMS.txt` with SHA-256 checksums for every
+downloadable artifact.
 
 | OS | Artifact | Notes |
 | --- | --- | --- |
 | macOS (Apple Silicon + Intel) | `Photo-Roulette-*-macOS-universal.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
-| Windows x64 | `Photo-Roulette-Setup-*.exe` | Includes FFmpeg. Inno Setup installer. |
+| Windows x64 | `Photo-Roulette-*-windows-x64-setup.exe` | Includes FFmpeg. Per-user Inno Setup installer, no admin rights required. Not code-signed. |
 | Linux x86_64 | `photo-roulette_*_amd64.deb` or `photo-roulette-*-linux-x86_64.tar.gz` | Includes FFmpeg. `sudo apt install ./photo-roulette_*_amd64.deb` |
 
 Installers are larger than the app itself because they bundle an LGPL FFmpeg
-build for offline video playback. The macOS app is ad-hoc signed because it is
-built without an Apple Developer ID. On another Mac, Gatekeeper may require
-right-click → **Open** the first time.
+build for offline video playback.
+
+### Windows: SmartScreen warning
+
+Windows installers are not code-signed, so SmartScreen may warn about an
+unknown publisher. Download only from this repository's Releases page and
+compare the installer's SHA-256 hash with the release's `SHA256SUMS.txt`.
+In PowerShell:
+
+```powershell
+Get-FileHash .\Photo-Roulette-<version>-windows-x64-setup.exe -Algorithm SHA256
+```
+
+The installer is per-user (no administrator prompt) and upgrades earlier
+versions in place.
+
+### macOS: Gatekeeper
+
+The macOS app is ad-hoc signed because it is built without an Apple Developer
+ID. On another Mac, Gatekeeper may require right-click → **Open** the first
+time. If macOS instead reports that the app is damaged, move
+`Photo Roulette.app` into `/Applications`, open Terminal, and run:
+
+```bash
+xattr -cr "/Applications/Photo Roulette.app"
+```
+
+Then open the app normally. Without notarization there isn't a nicer
+workaround; the command only removes the "downloaded from the internet" flag.
 
 ## Video support
 
@@ -133,29 +161,49 @@ Platform build requirements:
 The release build is recommended; debug builds decode photos and video at debug
 speed.
 
-## Installers and packaging
+### Command line
 
 ```sh
-# macOS .app
-./make-app.sh
+photo-roulette [FOLDER]              # optionally load a folder on startup
+photo-roulette -h | --help           # show usage and controls
+photo-roulette -V | --version        # print the version
+photo-roulette --smoke-test [FOLDER] # open, verify startup, and exit (CI)
+```
 
-# macOS .dmg
-./packaging/macos/make-dmg.sh
+The `PHOTO_ROULETTE_DISABLE_FFMPEG` environment variable disables FFmpeg
+discovery (used by the test suite).
 
-# Windows installer (run on Windows with Inno Setup installed)
-iscc packaging/windows/PhotoRoulette.iss /DMyAppVersion=1.1.1
+## Installers and packaging
+
+Run these from the repository root. For release-parity packages with bundled
+FFmpeg, fetch or build FFmpeg first:
+
+```sh
+# macOS .app / .dmg (universal LGPL FFmpeg built from source)
+./packaging/ffmpeg/build-macos.sh
+FFMPEG_BIN_DIR=packaging/ffmpeg/bin ./packaging/macos/make-dmg.sh
+
+# macOS .app only (with bundled FFmpeg)
+FFMPEG_BIN_DIR=packaging/ffmpeg/bin ./make-app.sh
+
+# Windows installer (PowerShell, with Inno Setup installed)
+./packaging/ffmpeg/fetch-windows.ps1
+iscc packaging/windows/PhotoRoulette.iss /DMyAppVersion=1.1.2
+# -> dist\Photo-Roulette-1.1.2-windows-x64-setup.exe
 
 # Linux .deb and portable tarball (run on Linux)
-VERSION=1.1.1 ./packaging/linux/build-packages.sh
+./packaging/ffmpeg/fetch-linux.sh
+FFMPEG_DIR=packaging/linux/ffmpeg VERSION=1.1.2 ./packaging/linux/build-packages.sh
 ```
 
 GitHub Actions builds the macOS DMG, Windows installer, Linux `.deb`, and Linux
-tarball for each tagged release, and publishes a `SHA256SUMS` file. Tag a
-release with:
+tarball for each tagged release, publishes `SHA256SUMS.txt`, and verifies that
+the tag matches `Cargo.toml`, `Cargo.lock`, and the Inno Setup script version.
+Tag a release with:
 
 ```sh
-git tag v1.1.1
-git push origin v1.1.1
+git tag -a v1.1.2 -m "Photo Roulette v1.1.2"
+git push origin v1.1.2
 ```
 
 The workflows live in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
@@ -164,7 +212,8 @@ The workflows live in `.github/workflows/ci.yml` and `.github/workflows/release.
 
 Photos: JPG, PNG, GIF, WebP, BMP, TIFF, QOI, TGA, HDR, EXR, and more. On macOS,
 HEIC/HEIF and AVIF are supported through ImageIO (`sips`); on Windows and Linux
-they go through ffmpeg when it is installed. HEIC support depends on the ffmpeg
+they go through FFmpeg when it is available (bundled in release packages, or
+installed separately for source builds). HEIC support depends on the FFmpeg
 build including an HEIF decoder.
 
 Videos: MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG, 3GP, and other formats
@@ -183,7 +232,8 @@ Settings are stored as JSON in the platform config directory:
 - Linux: `~/.config/photo-roulette/settings.json` (or `$XDG_CONFIG_HOME`)
 
 They contain the last folder path, volume, filename-overlay preference, and an
-optional custom ffmpeg path. Delete the file to reset the app.
+optional custom ffmpeg path. Delete the file to reset the app. Window geometry
+is saved separately by eframe's window persistence.
 
 ## How the "no repeats" part works
 
@@ -216,14 +266,15 @@ Package-content and CLI checks run alongside those tests.
 ## Known limitations
 
 - macOS app builds are ad-hoc signed and not notarized.
-- Windows installers are unsigned, so SmartScreen may warn on first launch.
+- Windows installers are unsigned, so SmartScreen may warn when running the
+  installer (see [Installation](#windows-smartscreen-warning)).
 - Video controls support play/pause, seek, restart, and volume, but not speed or
   subtitles.
 - HEIC on Windows/Linux depends on the bundled FFmpeg build including an HEIF
   decoder. macOS always supports it through ImageIO.
 - No RAW/PSD support.
 - The app does not modify or delete anything in the imported folder.
-- Installers are roughly 50–100 MB because they include FFmpeg.
+- Installers are roughly 45–80 MB because they include FFmpeg.
 
 ## Credits
 
@@ -236,6 +287,9 @@ Package-content and CLI checks run alongside those tests.
 - Built with [egui](https://github.com/emilk/egui) / eframe.
 
 License files for the fonts and icon are in `assets/fonts/` and `assets/icons/`.
+A full third-party component and license list is in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md); release packages bundle these
+texts under `licenses/` (or the platform's standard documentation directory).
 
 ## License
 
@@ -249,7 +303,8 @@ Smponias**, link back to this repository, state what you changed, and license
 your version under the same terms.
 
 **Commercial use requires a paid license** — see [COMMERCIAL.md](COMMERCIAL.md).
-Attribution, share-alike and trademark terms: [NOTICE](NOTICE).
+Attribution, share-alike and trademark terms: [NOTICE](NOTICE). Third-party
+components and licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Author
 

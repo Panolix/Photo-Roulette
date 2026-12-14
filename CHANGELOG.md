@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.2 - 2026-12-14
+
+- Standardized release engineering with the TeacherPro template:
+  - Windows installer now builds as `Photo-Roulette-<version>-windows-x64-setup.exe`; releases publish `SHA256SUMS.txt`.
+  - Installer metadata now includes `© 2026 Panagiotis Smponias`, publisher/homepage ARP URLs, and version info fields.
+  - Installer closes the running app and any `{app}`-scoped `ffmpeg`/`ffprobe` helper processes during install and uninstall.
+  - Documentation and license files now install under `licenses\` (legacy root copies are cleaned on upgrade), and `THIRD_PARTY_LICENSES.md` is bundled with all packages.
+- Added `THIRD_PARTY_LICENSES.md` and removed the redundant FFmpeg recommendation from the Linux `.deb`.
+- README now has an Installation section with unsigned Windows SmartScreen and macOS Gatekeeper notes, canonical artifact/checksum names, FFmpeg bundling build commands, CLI flag documentation, and minor accuracy fixes.
+- Release workflow verifies the release tag matches `Cargo.toml`, `Cargo.lock`, and the Inno Setup script version.
+
 ## 1.1.1 - 2026-11-25
 
 - Windows release builds are now GUI-subsystem binaries, so launching the app no longer opens a terminal window.

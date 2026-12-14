@@ -1,9 +1,0 @@
-Photo Roulette
-
-Photos work out of the box.
-
-For video playback, install ffmpeg separately and make sure it is on your PATH:
-
-    winget install Gyan.FFmpeg
-
-You can also put ffmpeg.exe and ffprobe.exe next to photo-roulette.exe.

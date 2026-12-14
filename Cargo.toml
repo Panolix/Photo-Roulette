@@ -1,11 +1,12 @@
 [package]
 name = "photo-roulette"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
-description = "A tiny photo and video roulette for group cringe sessions."
-authors = ["Panagiotis Smponias"]
+description = "Local-first desktop photo and video roulette for Windows, macOS, and Linux — deals every item once per round, with bundled FFmpeg video playback."
+authors = ["Panagiotis Smponias <info@cityframe-photography.com>"]
 license = "CC-BY-NC-SA-4.0"
 repository = "https://github.com/Panolix/Photo-Roulette"
+homepage = "https://github.com/Panolix/Photo-Roulette/releases"
 readme = "README.md"
 keywords = ["photo", "video", "egui", "roulette", "party"]
 categories = ["graphics", "multimedia", "gui"]

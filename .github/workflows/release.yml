@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build (for example v1.1.0)"
+        description: "Tag to build (for example v1.1.2)"
         required: true
         type: string
 
@@ -43,7 +43,7 @@ jobs:
         run: |
           gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$REPO" --draft \
-              --title "Photo Roulette ${TAG#v}" --generate-notes
+              --title "Photo Roulette v${TAG#v}" --generate-notes
 
   build:
     name: Package (${{ matrix.name }})
@@ -69,13 +69,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve version
+      - name: Resolve version and verify manifests
         shell: bash
         env:
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-          echo "Building version ${TAG#v}"
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$TAG" ]; then
+            echo "Release tag must look like v<version> (got '$TAG')" >&2
+            exit 1
+          fi
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
+          LOCK_VERSION="$(awk '/^name = "photo-roulette"$/{getline; gsub(/[^0-9.]/, "", $0); print; exit}' Cargo.lock | tr -d '\r')"
+          ISS_VERSION="$(sed -n 's/^[[:space:]]*#define MyAppVersion "\(.*\)"/\1/p' packaging/windows/PhotoRoulette.iss | head -n 1 | tr -d '\r')"
+          echo "tag=$VERSION cargo=$CARGO_VERSION lock=$LOCK_VERSION iss=$ISS_VERSION"
+          for pair in "Cargo.toml:$CARGO_VERSION" "Cargo.lock:$LOCK_VERSION" "PhotoRoulette.iss:$ISS_VERSION"; do
+            name="${pair%%:*}"
+            found="${pair#*:}"
+            if [ "$found" != "$VERSION" ]; then
+              echo "Version mismatch: release tag is $VERSION but $name has '$found'. Bump the manifests before tagging." >&2
+              exit 1
+            fi
+          done
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Building version ${VERSION}"
 
       - name: Install Linux build dependencies
         if: matrix.name == 'Linux'
@@ -170,7 +188,7 @@ jobs:
         if: matrix.name == 'Windows'
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist\Photo-Roulette-Setup-*.exe | Select-Object -First 1
+          $installer = Get-ChildItem dist\Photo-Roulette-*-windows-x64-setup.exe | Select-Object -First 1
           Start-Process -FilePath $installer.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           & "$env:LOCALAPPDATA\Programs\Photo Roulette\ffmpeg.exe" -version | Select-Object -First 1
 
@@ -230,6 +248,6 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           find release-assets -maxdepth 2 -type f -print
-          (cd release-assets && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          (cd release-assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
           gh release edit "$TAG" --repo "$REPO" --draft=false

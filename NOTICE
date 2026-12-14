@@ -8,7 +8,7 @@
 - **Website:** https://cityframe-photography.com
 - **License:** CC BY-NC-SA 4.0 — see [LICENSE](LICENSE)
 
-Copyright (c) 2026 Panagiotis Smponias. All rights reserved except as
+Copyright © 2026 Panagiotis Smponias. All rights reserved except as
 expressly granted by the license.
 
 ## What you may do
@@ -63,22 +63,10 @@ affiliation with the original author.
 
 ## Third-party components
 
-- **Archivo Black** and **Space Grotesk** fonts are distributed under the SIL
-  Open Font License. Their license texts are in `assets/fonts/`.
-- The **Bootstrap Icons** restart glyph is distributed under the MIT License;
-  its license text is in `assets/icons/`.
-- **FFmpeg** is bundled in release packages as an LGPL build: macOS is built
-  from FFmpeg source with `--disable-gpl --disable-nonfree`; Windows and Linux
-  use pinned [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
-  artifacts. Each package includes its license and `SOURCE.txt`; FFmpeg source
-  is available at <https://ffmpeg.org/download.html>. The bundled binaries are
-  unmodified. Do not replace them with GPL builds for redistribution without
-  meeting the GPL's requirements.
-- **rodio** and **cpal** are distributed under MIT/Apache-2.0 licenses, and
-  the **Symphonia** audio decoders are distributed under MPL-2.0; see
-  `Cargo.lock` for the exact versions.
-- Other Rust dependencies retain their respective licenses; run
-  `cargo license` or inspect `Cargo.lock` for the dependency set.
+Third-party components bundled with release packages (FFmpeg, fonts, Bootstrap
+Icons, and audio/Rust libraries) are listed with their licenses in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Their license texts are in
+`assets/fonts/` and `assets/icons/`.
 
 ## Contributions
 

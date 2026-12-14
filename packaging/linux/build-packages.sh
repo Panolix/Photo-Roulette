@@ -62,7 +62,7 @@ install -m 644 packaging/linux/photo-roulette.desktop \
   "$DEB_ROOT/usr/share/applications/photo-roulette.desktop"
 install -m 644 assets/PhotoRoulette-256.png \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/photo-roulette.png"
-install -m 644 README.md LICENSE COMMERCIAL.md NOTICE CLA.md \
+install -m 644 README.md LICENSE COMMERCIAL.md NOTICE CLA.md THIRD_PARTY_LICENSES.md \
   "$DEB_ROOT/usr/share/doc/photo-roulette/"
 install -m 644 assets/fonts/OFL-ArchivoBlack.txt assets/fonts/OFL-SpaceGrotesk.txt \
   assets/icons/LICENSE-bootstrap-icons.txt \
@@ -77,11 +77,10 @@ Architecture: ${DEB_ARCH}
 Maintainer: Panagiotis Smponias <info@cityframe-photography.com>
 Homepage: https://github.com/Panolix/Photo-Roulette
 Depends: libc6, libgcc-s1, libgl1, libx11-6, libxkbcommon0, libwayland-client0, libegl1, libasound2
-Recommends: ffmpeg
-Description: A tiny photo and video roulette for group cringe sessions
+Description: Local-first desktop photo and video roulette
  Import a folder of photos and videos, then deal one random item at a time.
- Every item is shown once per round. Video playback needs ffmpeg; audio is
- handled by rodio on macOS, Windows and Linux.
+ Every item is shown once per round. Release packages bundle FFmpeg for video
+ playback; audio is handled by rodio.
 EOF
 
 chmod 755 "$DEB_ROOT/usr/bin/photo-roulette"
@@ -90,7 +89,7 @@ dpkg-deb --build --root-owner-group "$DEB_ROOT" \
 
 mkdir -p "$PORTABLE"
 cp "$BIN" "$PORTABLE/photo-roulette"
-cp README.md LICENSE COMMERCIAL.md NOTICE CLA.md "$PORTABLE/"
+cp README.md LICENSE COMMERCIAL.md NOTICE CLA.md THIRD_PARTY_LICENSES.md "$PORTABLE/"
 cp packaging/linux/photo-roulette.desktop "$PORTABLE/"
 cp assets/PhotoRoulette-256.png "$PORTABLE/photo-roulette.png"
 cp assets/fonts/OFL-ArchivoBlack.txt assets/fonts/OFL-SpaceGrotesk.txt \
