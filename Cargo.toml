@@ -1,6 +1,6 @@
 [package]
 name = "photo-roulette"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2024"
 description = "Local-first desktop photo and video roulette for Windows, macOS, and Linux — deals every item once per round, with bundled FFmpeg video playback."
 authors = ["Panagiotis Smponias <info@cityframe-photography.com>"]

@@ -1,7 +1,7 @@
 # Photo Roulette
 
 <p align="center">
-  <img src="assets/PhotoRoulette-256.png?v=1.1.2" width="128" alt="Photo Roulette icon">
+  <img src="assets/PhotoRoulette-256.png?v=1.1.3" width="128" alt="Photo Roulette icon">
 </p>
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](https://github.com/Panolix/Photo-Roulette/releases)
@@ -188,12 +188,12 @@ FFMPEG_BIN_DIR=packaging/ffmpeg/bin ./make-app.sh
 
 # Windows installer (PowerShell, with Inno Setup installed)
 ./packaging/ffmpeg/fetch-windows.ps1
-iscc packaging/windows/PhotoRoulette.iss /DMyAppVersion=1.1.2
-# -> dist\Photo-Roulette-1.1.2-windows-x64-setup.exe
+iscc packaging/windows/PhotoRoulette.iss /DMyAppVersion=1.1.3
+# -> dist\Photo-Roulette-1.1.3-windows-x64-setup.exe
 
 # Linux .deb and portable tarball (run on Linux)
 ./packaging/ffmpeg/fetch-linux.sh
-FFMPEG_DIR=packaging/linux/ffmpeg VERSION=1.1.2 ./packaging/linux/build-packages.sh
+FFMPEG_DIR=packaging/linux/ffmpeg VERSION=1.1.3 ./packaging/linux/build-packages.sh
 ```
 
 GitHub Actions builds the macOS DMG, Windows installer, Linux `.deb`, and Linux
@@ -202,8 +202,8 @@ the tag matches `Cargo.toml`, `Cargo.lock`, and the Inno Setup script version.
 Tag a release with:
 
 ```sh
-git tag -a v1.1.2 -m "Photo Roulette v1.1.2"
-git push origin v1.1.2
+git tag -a v1.1.3 -m "Photo Roulette v1.1.3"
+git push origin v1.1.3
 ```
 
 The workflows live in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.

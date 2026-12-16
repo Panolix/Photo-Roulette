@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3 - 2026-12-16
+
+- Refreshed the app icon with the new color roulette-wheel artwork (`PhotoRoulette-1024.png`, `PhotoRoulette-256.png`, `PhotoRoulette.icns`, `PhotoRoulette.ico`) used by the macOS app bundle, Linux desktop packages, Windows executable/installer and in-app window icon.
+- Rebuilt `PhotoRoulette.icns` with all 10 macOS icon sizes (16–1024 px) for crisp Finder, Dock and DMG rendering.
+- Bumped the version to 1.1.3 (`Cargo.toml`, `Cargo.lock`, `packaging/windows/PhotoRoulette.iss`) and refreshed README version references.
+
 ## 1.1.2 - 2026-12-14
 
 - Standardized release engineering with the TeacherPro template:
