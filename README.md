@@ -42,7 +42,7 @@ Installers are larger than the app itself because they bundle FFmpeg for offline
 
 ## Video support
 
-Release packages include [ffmpeg](https://ffmpeg.org/), so videos work without a separate install. The app looks for FFmpeg next to the executable, in its `ffmpeg/` subfolder, in common install locations and in `PATH`, and remembers a custom path chosen through **Locate ffmpeg**.
+Release packages include [ffmpeg](https://ffmpeg.org/), so videos work without a separate install. The app looks for FFmpeg next to the executable, in its `ffmpeg/` subfolder, in common install locations and in `PATH`. A custom path chosen through **Locate ffmpeg** takes precedence over these defaults and is remembered.
 
 Videos up to 1920 px at 30 fps are decoded; audio is extracted as compact AAC/M4A with a WAV fallback. Supported formats include MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG and 3GP.
 
@@ -72,7 +72,7 @@ cd Photo-Roulette
 cargo run --release
 
 # Or start with a folder already loaded
-cargo run --release -- ~/Pictures/high-school
+cargo run --release -- ~/Pictures/photos
 ```
 
 Platform build requirements:
@@ -120,6 +120,8 @@ cargo test --locked
 cargo deny check
 cargo audit
 ```
+
+`cargo-deny` and `cargo-audit` are optional local tools (`cargo install cargo-deny cargo-audit`); CI enforces the dependency policy with `cargo deny check`.
 
 The test suite covers the shuffle bag, folder scanning and cancellation, settings/history, and a generated-video pipeline test (skipped automatically if FFmpeg is not installed). CI also launches the real GUI with `--smoke-test` on macOS and Linux; Windows CI runners only expose OpenGL 1.1, so Windows GUI validation needs a real desktop.
 
