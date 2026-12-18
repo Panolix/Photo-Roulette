@@ -56,15 +56,10 @@ build_arch() {
 }
 
 build_arch arm64
-build_arch x86_64
 
 for tool in ffmpeg ffprobe; do
     strip -x "$WORK/build-arm64/out/bin/$tool"
-    strip -x "$WORK/build-x86_64/out/bin/$tool"
-    lipo -create \
-        "$WORK/build-arm64/out/bin/$tool" \
-        "$WORK/build-x86_64/out/bin/$tool" \
-        -output "$OUT/$tool"
+    cp "$WORK/build-arm64/out/bin/$tool" "$OUT/$tool"
     chmod +x "$OUT/$tool"
 done
 
@@ -76,7 +71,7 @@ Build script: https://github.com/Panolix/Photo-Roulette/blob/main/packaging/ffmp
 License: LGPL-2.1-or-later (see LICENSE)
 
 This is an unmodified LGPL build of FFmpeg with --disable-gpl and
---disable-nonfree. The universal binary is built for macOS $MIN_MACOS and
+--disable-nonfree. The Apple Silicon (arm64) binary is built for macOS $MIN_MACOS and
 later with the script above.
 EOF
 

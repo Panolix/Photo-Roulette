@@ -32,7 +32,7 @@ Grab an installer from the [latest release](https://github.com/Panolix/Photo-Rou
 
 | OS | Installer | Notes |
 | --- | --- | --- |
-| macOS (Apple Silicon + Intel) | `Photo-Roulette-<version>-macOS-universal.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
+| macOS (Apple Silicon) | `Photo-Roulette-<version>-macOS-arm64.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
 | Windows x64 | `Photo-Roulette-<version>-windows-x64-setup.exe` | Includes FFmpeg. Per-user Inno Setup wizard, no admin rights required. Not code-signed. |
 | Linux x86_64 (Debian/Ubuntu) | `photo-roulette_<version>_amd64.deb` | Includes FFmpeg. Install with `sudo apt install ./photo-roulette_<version>_amd64.deb`. |
 
@@ -46,7 +46,7 @@ Release packages include [ffmpeg](https://ffmpeg.org/), so videos work without a
 
 Videos up to 1920 px at 30 fps are decoded; audio is extracted as compact AAC/M4A with a WAV fallback. Supported formats include MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG and 3GP.
 
-Release builds use `packaging/ffmpeg/`: macOS builds a universal LGPL FFmpeg from source, while Windows and Linux download pinned BtbN LGPL builds and verify their SHA-256 checksums. The bundled builds are unmodified LGPL redistributions with license and source information included in each package — see [`packaging/ffmpeg/README.md`](packaging/ffmpeg/README.md).
+Release builds use `packaging/ffmpeg/`: macOS builds an Apple Silicon (arm64) LGPL FFmpeg from source, while Windows and Linux download pinned BtbN LGPL builds and verify their SHA-256 checksums. The bundled builds are unmodified LGPL redistributions with license and source information included in each package — see [`packaging/ffmpeg/README.md`](packaging/ffmpeg/README.md).
 
 ## Controls
 
@@ -127,6 +127,7 @@ The test suite covers the shuffle bag, folder scanning and cancellation, setting
 
 ## Known limitations
 
+- macOS builds target Apple Silicon (arm64) only; Intel Macs are not supported.
 - macOS app builds are ad-hoc signed and not notarized; Windows installers are unsigned.
 - Video controls support play/pause, seek, restart and volume, but not speed or subtitles.
 - HEIC on Windows/Linux depends on the bundled FFmpeg build including an HEIF decoder. macOS always supports it through ImageIO.

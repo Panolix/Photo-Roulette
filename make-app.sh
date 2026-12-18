@@ -7,24 +7,22 @@ APP_NAME="Photo Roulette"
 APP="dist/${APP_NAME}.app"
 BUNDLE_ID="com.panolix.photoroulette"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}"
+TARGET="aarch64-apple-darwin"
 
-echo "Building Photo Roulette ${VERSION} (release)..."
 if [ "${UNIVERSAL:-0}" = "1" ]; then
-    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-    cargo build --release --locked --target aarch64-apple-darwin
-    cargo build --release --locked --target x86_64-apple-darwin
-    lipo -create \
-        target/aarch64-apple-darwin/release/photo-roulette \
-        target/x86_64-apple-darwin/release/photo-roulette \
-        -output target/release/photo-roulette
-else
-    cargo build --release --locked
+    echo "UNIVERSAL=1 is no longer supported: Photo Roulette ships Apple Silicon (arm64) only." >&2
+    exit 1
 fi
+
+echo "Building Photo Roulette ${VERSION} (release, Apple Silicon arm64)..."
+rustup target add "$TARGET" >/dev/null 2>&1 || true
+cargo build --release --locked --target "$TARGET"
+BIN="target/$TARGET/release/photo-roulette"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
 
-cp target/release/photo-roulette "$APP/Contents/MacOS/photo-roulette"
+cp "$BIN" "$APP/Contents/MacOS/photo-roulette"
 cp assets/PhotoRoulette.icns "$APP/Contents/Resources/PhotoRoulette.icns"
 
 # Optional: bundle an LGPL ffmpeg next to the executable. See

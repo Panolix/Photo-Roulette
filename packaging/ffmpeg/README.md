@@ -5,9 +5,9 @@ install. Source builds do not include it automatically.
 
 ## How the release build works
 
-- **macOS:** `build-macos.sh` downloads FFmpeg 9.0, builds arm64 and x86_64
-  static binaries with `--disable-gpl --disable-nonfree`, lipos them, and writes
-  them to `packaging/ffmpeg/bin/`. `make-app.sh` copies them into
+- **macOS:** `build-macos.sh` downloads FFmpeg 9.0 and builds an Apple Silicon
+  (arm64) static binary with `--disable-gpl --disable-nonfree`, writing it to
+  `packaging/ffmpeg/bin/`. `make-app.sh` copies them into
   `Photo Roulette.app/Contents/MacOS/`.
 - **Windows:** `fetch-windows.ps1` downloads FFmpeg 9.1 from a pinned BtbN
   autobuild release (`autobuild-2026-12-13-12-49`), verifies its SHA-256, and
@@ -42,7 +42,7 @@ update the checksum in the fetch script.
 ## Manual use
 
 ```sh
-# macOS universal static build
+# macOS Apple Silicon (arm64) static build
 ./packaging/ffmpeg/build-macos.sh
 FFMPEG_BIN_DIR=packaging/ffmpeg/bin ./packaging/macos/make-dmg.sh
 

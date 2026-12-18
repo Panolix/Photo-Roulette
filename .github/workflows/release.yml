@@ -116,7 +116,7 @@ jobs:
 
       - name: Add macOS targets
         if: matrix.name == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        run: rustup target add aarch64-apple-darwin
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
@@ -124,7 +124,6 @@ jobs:
       - name: Build macOS DMG
         if: matrix.name == 'macOS'
         env:
-          UNIVERSAL: "1"
           FFMPEG_BIN_DIR: packaging/ffmpeg/bin
         run: |
           brew install nasm
@@ -137,7 +136,10 @@ jobs:
           "dist/Photo Roulette.app/Contents/MacOS/photo-roulette" --version
           "dist/Photo Roulette.app/Contents/MacOS/ffmpeg" -version | head -n 1
           "dist/Photo Roulette.app/Contents/MacOS/ffprobe" -version | head -n 1
+          lipo -info "dist/Photo Roulette.app/Contents/MacOS/photo-roulette"
           lipo -info "dist/Photo Roulette.app/Contents/MacOS/ffmpeg"
+          test "$(lipo -archs "dist/Photo Roulette.app/Contents/MacOS/photo-roulette")" = "arm64"
+          test "$(lipo -archs "dist/Photo Roulette.app/Contents/MacOS/ffmpeg")" = "arm64"
           hdiutil verify dist/*.dmg
 
       - name: Smoke test packaged macOS app with bundled ffmpeg
@@ -248,7 +250,7 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#v}"
           expected=(
-            "Photo-Roulette-${VERSION}-macOS-universal.dmg"
+            "Photo-Roulette-${VERSION}-macOS-arm64.dmg"
             "Photo-Roulette-${VERSION}-windows-x64-setup.exe"
             "photo-roulette_${VERSION}_amd64.deb"
           )
