@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0 - 2026-12-18
+
+- First 1.0 release. Releases now publish the macOS universal DMG, Windows x64 per-user setup wizard and Linux amd64 `.deb` installer, alongside GitHub's automatic source archives.
+- Standardized installer metadata and documentation; README updated for the current packaging.
+
 ## 1.1.3 - 2026-12-16
 
 - Refreshed the app icon with the new color roulette-wheel artwork (`PhotoRoulette-1024.png`, `PhotoRoulette-256.png`, `PhotoRoulette.icns`, `PhotoRoulette.ico`) used by the macOS app bundle, Linux desktop packages, Windows executable/installer and in-app window icon.

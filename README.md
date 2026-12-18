@@ -1,7 +1,7 @@
 # Photo Roulette
 
 <p align="center">
-  <img src="assets/PhotoRoulette-256.png?v=1.1.3" width="120" alt="Photo Roulette icon">
+  <img src="assets/PhotoRoulette-256.png" width="120" alt="Photo Roulette icon">
 </p>
 
 A small desktop app for the group chat's worst photos — and videos. Point it at a folder, press **Deal the first one**, and it shows one random photo or video at a time. Every item is dealt exactly once per round, so nobody has to see the same cursed memory twice.
@@ -19,26 +19,26 @@ Everything stays local: no account, cloud service, upload or tracking.
 
 ## Features
 
-- **Shuffle bag** — every item is dealt once per round. Starting a new round reshuffles everything and avoids repeating the item that closed the previous round.
-- **Photos and videos** — folder scanning and image/video decoding run in the background so the window stays responsive. Drag a folder or a pile of files onto the window to load it. Handles EXIF rotation, large images, transparency, HEIC/AVIF and many video formats.
-- **Video controls** — click to pause/play, drag the timeline to seek, restart without advancing the round, adjust volume or press `M` to mute.
-- **Round controls** — `‹ BACK` / `Backspace` returns to the previous item without disturbing the round; fullscreen mode, optional filename overlay and remembered volume.
-- **Remembers your setup** — last folder, volume, overlay preference, custom FFmpeg path and window geometry.
-- **Bundled FFmpeg in releases** — macOS, Windows and Linux packages include an LGPL FFmpeg build so video playback works offline.
+- **Shuffle bag.** Every item is dealt once per round. Starting a new round reshuffles everything and avoids repeating the item that closed the previous round.
+- **Photos and videos.** Folder scanning and image/video decoding run in the background so the window stays responsive. Drag a folder or a pile of files onto the window to load it. Handles EXIF rotation, large images, transparency, HEIC/AVIF and many video formats.
+- **Video controls.** Click to pause/play, drag the timeline to seek, restart without advancing the round, adjust volume or press `M` to mute.
+- **Round controls.** `‹ BACK` / `Backspace` returns to the previous item without disturbing the round; fullscreen mode, optional filename overlay and remembered volume.
+- **Remembers your setup.** Last folder, volume, overlay preference, custom FFmpeg path and window geometry.
+- **Bundled FFmpeg in releases.** macOS, Windows and Linux packages include an LGPL FFmpeg build so video playback works offline.
 
 ## Installation
 
-Grab a build from the [latest release](https://github.com/Panolix/Photo-Roulette/releases/latest). Each release also publishes `SHA256SUMS.txt` with SHA-256 checksums for every downloadable artifact.
+Grab an installer from the [latest release](https://github.com/Panolix/Photo-Roulette/releases/latest):
 
-| OS | Artifact | Notes |
+| OS | Installer | Notes |
 | --- | --- | --- |
 | macOS (Apple Silicon + Intel) | `Photo-Roulette-<version>-macOS-universal.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
-| Windows x64 | `Photo-Roulette-<version>-windows-x64-setup.exe` | Includes FFmpeg. Per-user Inno Setup installer, no admin rights required. Not code-signed. |
-| Linux x86_64 | `photo-roulette_<version>_amd64.deb` or `photo-roulette-<version>-linux-x86_64.tar.gz` | Includes FFmpeg. `sudo apt install ./photo-roulette_<version>_amd64.deb` |
+| Windows x64 | `Photo-Roulette-<version>-windows-x64-setup.exe` | Includes FFmpeg. Per-user Inno Setup wizard, no admin rights required. Not code-signed. |
+| Linux x86_64 (Debian/Ubuntu) | `photo-roulette_<version>_amd64.deb` | Includes FFmpeg. Install with `sudo apt install ./photo-roulette_<version>_amd64.deb`. |
 
 Installers are larger than the app itself because they bundle FFmpeg for offline video playback.
 
-> **Unsigned builds.** Windows SmartScreen may warn about an unknown publisher; verify the installer against `SHA256SUMS.txt` (for example `Get-FileHash .\Photo-Roulette-<version>-windows-x64-setup.exe -Algorithm SHA256`). On macOS, right-click → **Open** on first launch; if macOS reports the app as damaged, move `Photo Roulette.app` to `/Applications` and run `xattr -cr "/Applications/Photo Roulette.app"`, then open it normally.
+> **Unsigned builds.** Windows SmartScreen may warn about an unknown publisher; choose **More info → Run anyway** if you downloaded the installer from this repository. On macOS, right-click → **Open** on first launch; if macOS reports the app as damaged, move `Photo Roulette.app` to `/Applications` and run `xattr -cr "/Applications/Photo Roulette.app"`, then open it normally.
 
 ## Video support
 
@@ -94,7 +94,7 @@ Source builds do not include FFmpeg; install it separately (for example `brew in
 
 ## Releases and packaging
 
-Tagged releases are built by GitHub Actions: the workflow builds the macOS DMG, Windows installer, Linux `.deb` and Linux tarball, publishes `SHA256SUMS.txt`, and verifies that the tag matches `Cargo.toml`, `Cargo.lock` and the Inno Setup script version.
+Tagged releases are built by GitHub Actions: the workflow builds the macOS DMG, Windows installer and Linux `.deb`, then publishes those three installers to the GitHub release. The build verifies that the tag matches `Cargo.toml`, `Cargo.lock` and the Inno Setup script version.
 
 ```sh
 git tag -a vX.Y.Z -m "Photo Roulette vX.Y.Z"
@@ -132,7 +132,7 @@ The test suite covers the shuffle bag, folder scanning and cancellation, setting
 - HEIC on Windows/Linux depends on the bundled FFmpeg build including an HEIF decoder. macOS always supports it through ImageIO.
 - No RAW/PSD support.
 - The app does not modify or delete anything in the imported folder.
-- Installers are roughly 45–80 MB because they include FFmpeg.
+- Installers are larger than the app because they include FFmpeg.
 
 ## Credits and license
 

@@ -1,9 +1,11 @@
 #define MyAppName "Photo Roulette"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.3"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "Panagiotis Smponias"
-#define MyAppURL "https://github.com/Panolix/Photo-Roulette/releases"
+#define MyAppURL "https://github.com/Panolix/Photo-Roulette"
+#define MyAppSupportURL "https://github.com/Panolix/Photo-Roulette/issues"
+#define MyAppUpdatesURL "https://github.com/Panolix/Photo-Roulette/releases"
 #define MyAppExeName "photo-roulette.exe"
 #define MyAppCopyright "Copyright © 2026 Panagiotis Smponias. Licensed under CC BY-NC-SA 4.0."
 #define ProjectRoot "..\.."
@@ -15,8 +17,8 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}
-AppUpdatesURL={#MyAppURL}
+AppSupportURL={#MyAppSupportURL}
+AppUpdatesURL={#MyAppUpdatesURL}
 AppCopyright={#MyAppCopyright}
 DefaultDirName={localappdata}\Programs\Photo Roulette
 DefaultGroupName={#MyAppName}

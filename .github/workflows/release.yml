@@ -60,9 +60,7 @@ jobs:
             artifact_glob: dist/*.exe
           - name: Linux
             os: ubuntu-24.04
-            artifact_glob: |
-              dist/*.deb
-              dist/*.tar.gz
+            artifact_glob: dist/*.deb
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -241,13 +239,37 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Attach files and publish
+      - name: Attach installers and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.create-release.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          expected=(
+            "Photo-Roulette-${VERSION}-macOS-universal.dmg"
+            "Photo-Roulette-${VERSION}-windows-x64-setup.exe"
+            "photo-roulette_${VERSION}_amd64.deb"
+          )
           find release-assets -maxdepth 2 -type f -print
-          (cd release-assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
-          gh release edit "$TAG" --repo "$REPO" --draft=false
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' | while IFS= read -r name; do
+            keep=0
+            for want in "${expected[@]}"; do
+              if [ "$name" = "$want" ]; then keep=1; fi
+            done
+            if [ "$keep" -eq 0 ]; then
+              echo "Removing non-installer asset: $name"
+              gh release delete-asset "$TAG" "$name" --repo "$REPO" --yes || true
+            fi
+          done
+          remaining="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
+          wanted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          if [ "$remaining" != "$wanted" ]; then
+            echo "::error::Release assets do not match the expected installer set."
+            echo "Expected:"; printf '%s\n' "$wanted"
+            echo "Found:"; printf '%s\n' "$remaining"
+            exit 1
+          fi
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
