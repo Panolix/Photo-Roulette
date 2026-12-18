@@ -19,6 +19,11 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
+cp assets/PhotoRoulette.icns "$STAGE/.VolumeIcon.icns"
+if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "$STAGE/.VolumeIcon.icns" || true
+    SetFile -a C "$STAGE" || true
+fi
 
 rm -f "$DMG"
 hdiutil create \
