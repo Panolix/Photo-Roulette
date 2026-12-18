@@ -23,18 +23,17 @@ rm -rf "$STAGE" "$RW_DMG" "$DMG"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-cp assets/PhotoRoulette.icns "$STAGE/.VolumeIcon.icns"
-if command -v SetFile >/dev/null 2>&1; then
-    SetFile -c icnC "$STAGE/.VolumeIcon.icns" || true
-    SetFile -a C "$STAGE" || true
-fi
-
 hdiutil create -volname "$VOLNAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null
 
 MNT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/roulette-dmg-mount.XXXXXX")"
 MOUNT_DIR="$MNT_ROOT/$VOLNAME"
 mkdir -p "$MOUNT_DIR"
 hdiutil attach "$RW_DMG" -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR" >/dev/null
+cp assets/PhotoRoulette.icns "$MOUNT_DIR/.VolumeIcon.icns"
+if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "$MOUNT_DIR/.VolumeIcon.icns" || true
+    SetFile -a C "$MOUNT_DIR" || true
+fi
 layout_ok=0
 for attempt in 1 2 3; do
     if osascript <<EOF
