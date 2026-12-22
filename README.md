@@ -8,6 +8,7 @@ A small desktop app for the group chat's worst photos — and videos. Point it a
 
 Everything stays local: no account, cloud service, upload or tracking.
 
+[![CI](https://github.com/Panolix/Photo-Roulette/actions/workflows/ci.yml/badge.svg)](https://github.com/Panolix/Photo-Roulette/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](https://github.com/Panolix/Photo-Roulette/releases)
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-blue.svg)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 
@@ -134,6 +135,10 @@ The test suite covers the shuffle bag, folder scanning and cancellation, setting
 - No RAW/PSD support.
 - The app does not modify or delete anything in the imported folder.
 - Installers are larger than the app because they include FFmpeg.
+
+## Contributing
+
+Bug reports and pull requests are welcome via [GitHub Issues](https://github.com/Panolix/Photo-Roulette/issues). Run `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` before opening a PR; contributions are accepted under [CLA.md](CLA.md).
 
 ## Credits and license
 

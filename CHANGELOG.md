@@ -6,6 +6,8 @@
 - macOS builds target Apple Silicon only; Intel Mac builds and future universal-build workflows were removed.
 - Standardized installer metadata and documentation; README updated for the current packaging.
 
+> **Version-reset note:** Releases prior to `1.0.0` (listed below) belong to the pre-reset `0.2.0`–`1.1.3` numbering line.
+
 ## 1.1.3 - 2026-12-16
 
 - Refreshed the app icon with the new color roulette-wheel artwork (`PhotoRoulette-1024.png`, `PhotoRoulette-256.png`, `PhotoRoulette.icns`, `PhotoRoulette.ico`) used by the macOS app bundle, Linux desktop packages, Windows executable/installer and in-app window icon.
