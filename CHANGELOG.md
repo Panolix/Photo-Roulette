@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 - 2026-12-22
+
+- Split `src/main.rs` into focused `player.rs` and `widgets.rs` modules with no behavior or output changes.
+- Added CI badge and Contributing section to `README.md`, clarified version reset in `CHANGELOG.md`, and updated the workflow dispatch example in `release.yml`.
+
 ## 1.0.0 - 2026-12-18
 
 - First 1.0 release. Releases now publish the macOS Apple Silicon (arm64) DMG, Windows x64 per-user setup wizard and Linux amd64 `.deb` installer, alongside GitHub's automatic source archives.
