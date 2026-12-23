@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 - 2026-12-23
+
+- Fixed macOS DMG volume icon by creating the image as HFS+, applying `.VolumeIcon.icns` in a separate `-nobrowse` pass after Finder layout, and verifying `.VolumeIcon.icns`, `icnC`, and the `C` custom-icon flag on the final DMG.
+- Hardened the Windows Inno Setup installer with 4-part `VersionInfoVersion` and legacy all-users (`HKLM`) cleanup before installing per-user.
+- Standardized release asset filenames to `Photo-Roulette-<version>-macos-arm64.dmg`, `Photo-Roulette-<version>-windows-x64-setup.exe`, and `Photo-Roulette-<version>-linux-amd64.deb`.
+- Release workflow dispatch input now accepts versions with or without a leading `v`.
+
 ## 1.0.1 - 2026-12-22
 
 - Split `src/main.rs` into focused `player.rs` and `widgets.rs` modules with no behavior or output changes.

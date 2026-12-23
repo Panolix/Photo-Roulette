@@ -33,9 +33,9 @@ Grab an installer from the [latest release](https://github.com/Panolix/Photo-Rou
 
 | OS | Installer | Notes |
 | --- | --- | --- |
-| macOS (Apple Silicon) | `Photo-Roulette-<version>-macOS-arm64.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
+| macOS (Apple Silicon) | `Photo-Roulette-<version>-macos-arm64.dmg` | Includes FFmpeg. Drag **Photo Roulette** into Applications. Ad-hoc signed, not notarized. |
 | Windows x64 | `Photo-Roulette-<version>-windows-x64-setup.exe` | Includes FFmpeg. Per-user Inno Setup wizard, no admin rights required. Not code-signed. |
-| Linux x86_64 (Debian/Ubuntu) | `photo-roulette_<version>_amd64.deb` | Includes FFmpeg. Install with `sudo apt install ./photo-roulette_<version>_amd64.deb`. |
+| Linux x86_64 (Debian/Ubuntu) | `Photo-Roulette-<version>-linux-amd64.deb` | Includes FFmpeg. Install with `sudo apt install ./Photo-Roulette-<version>-linux-amd64.deb`. |
 
 Installers are larger than the app itself because they bundle FFmpeg for offline video playback.
 

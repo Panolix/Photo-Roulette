@@ -1,6 +1,6 @@
 #define MyAppName "Photo Roulette"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.1.0"
 #endif
 #define MyAppPublisher "Panagiotis Smponias"
 #define MyAppURL "https://github.com/Panolix/Photo-Roulette"
@@ -33,7 +33,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName}
 VersionInfoCopyright={#MyAppCopyright}
@@ -123,10 +123,69 @@ begin
   Exec(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+const
+  CurrentAppIdKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{E595D8A1-252D-44DF-B376-5CD0CB18CA46}_is1';
+
+function ExtractExePath(const Command: string): string;
+var
+  Trimmed: string;
+  QuotePos: Integer;
+begin
+  Trimmed := Trim(Command);
+  if (Length(Trimmed) > 0) and (Trimmed[1] = '"') then
+  begin
+    QuotePos := Pos('"', Copy(Trimmed, 2, Length(Trimmed)));
+    if QuotePos > 0 then
+      Result := Copy(Trimmed, 2, QuotePos - 1)
+    else
+      Result := '';
+  end
+  else
+  begin
+    QuotePos := Pos(' ', Trimmed);
+    if QuotePos > 0 then
+      Result := Copy(Trimmed, 1, QuotePos - 1)
+    else
+      Result := Trimmed;
+  end;
+end;
+
+function RemoveLegacyMachineInstall: string;
+var
+  UninstallCmd, Uninstaller: string;
+  ExitCode, Tries: Integer;
 begin
   Result := '';
+  if (not RegKeyExists(HKLM64, CurrentAppIdKey)) and (not RegKeyExists(HKLM32, CurrentAppIdKey)) then
+    Exit;
+  UninstallCmd := '';
+  if not RegQueryStringValue(HKLM64, CurrentAppIdKey, 'UninstallString', UninstallCmd) then
+    RegQueryStringValue(HKLM32, CurrentAppIdKey, 'UninstallString', UninstallCmd);
+  Uninstaller := ExtractExePath(UninstallCmd);
+  if (Uninstaller = '') or (not FileExists(Uninstaller)) then
+  begin
+    Result := 'An old all-users installation of {#MyAppName} was detected. Uninstall it from Settings > Apps, then run this installer again.';
+    Exit;
+  end;
+  if not ShellExec('runas', Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+  begin
+    Result := 'The old all-users {#MyAppName} installation could not be removed. Uninstall it from Settings > Apps, then run this installer again.';
+    Exit;
+  end;
+  for Tries := 1 to 30 do
+  begin
+    if (not RegKeyExists(HKLM64, CurrentAppIdKey)) and (not RegKeyExists(HKLM32, CurrentAppIdKey)) then
+      Exit;
+    Sleep(500);
+  end;
+  Result := 'The old all-users {#MyAppName} installation is still registered. Uninstall it from Settings > Apps, then run this installer again.';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  NeedsRestart := False;
   StopAppProcesses(ExpandConstant('{app}'));
+  Result := RemoveLegacyMachineInstall;
 end;
 
 function InitializeUninstall(): Boolean;

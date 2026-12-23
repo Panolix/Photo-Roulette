@@ -85,7 +85,7 @@ EOF
 
 chmod 755 "$DEB_ROOT/usr/bin/photo-roulette"
 dpkg-deb --build --root-owner-group "$DEB_ROOT" \
-  "dist/photo-roulette_${VERSION}_${DEB_ARCH}.deb" >/dev/null
+  "dist/Photo-Roulette-${VERSION}-linux-amd64.deb" >/dev/null
 
 mkdir -p "$PORTABLE"
 cp "$BIN" "$PORTABLE/photo-roulette"
@@ -123,5 +123,5 @@ fi
 tar -czf "$TARBALL" -C "$(dirname "$PORTABLE")" "$(basename "$PORTABLE")"
 
 echo "Built:"
-echo "  dist/photo-roulette_${VERSION}_${DEB_ARCH}.deb"
+echo "  dist/Photo-Roulette-${VERSION}-linux-amd64.deb"
 echo "  $TARBALL"
