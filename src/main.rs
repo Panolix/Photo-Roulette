@@ -1,14 +1,18 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+mod cli;
 mod deck;
+mod dialogs;
 mod history;
 mod loader;
+mod platform;
 mod player;
 mod settings;
 mod theme;
 mod video;
 mod widgets;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,22 +20,23 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Id, LayerId, Layout, Margin, Order, RichText,
-    Sense, Stroke, StrokeKind, pos2, vec2,
+    self, Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 
+use cli::CliAction;
 use deck::Round;
+use dialogs::{FfmpegDialogAction, Notice, NoticeKind, OptionsAction};
 use history::History;
 use loader::LoadedPhoto;
 use player::{
-    CurrentPhoto, CurrentVideo, LoadIntent, PendingLoad, PendingVideo, VideoAction, draw_photo,
-    draw_video,
+    AnimationState, CurrentPhoto, CurrentVideo, LoadIntent, PendingLoad, PendingVideo, VideoAction,
+    draw_photo, draw_video,
 };
-use settings::Settings;
+use settings::{MediaFilter, SavedRound, Settings};
 use theme::{ACCENT, BG, BORDER, CARD, CARD_BACK, GOOD, MUTED, MUTED_DIM, TEXT};
 use widgets::{
-    display_name, draw_empty, draw_loading, draw_scanning, fade_color, primary_button,
-    secondary_button, text_button,
+    display_name, draw_empty, draw_loading, draw_scanning, primary_button, secondary_button,
+    text_button,
 };
 
 /// A little bit of suspense is half the fun.
@@ -43,19 +48,8 @@ struct LoadMessage {
     result: Result<LoadedPhoto, String>,
 }
 
-#[derive(Clone, Copy)]
-enum NoticeKind {
-    Info,
-    Error,
-}
-
-struct Notice {
-    text: String,
-    kind: NoticeKind,
-    until: f64,
-}
-
 struct ScanState {
+    roots: Vec<PathBuf>,
     rx: Receiver<Result<loader::MediaLibrary, loader::ScanError>>,
     cancel: Arc<AtomicBool>,
     found: Arc<AtomicUsize>,
@@ -71,8 +65,11 @@ struct SmokeTest {
 }
 
 struct PhotoRoulette {
+    all_library: Vec<PathBuf>,
+    excluded_paths: HashSet<PathBuf>,
     library: Vec<PathBuf>,
     round: Option<Round>,
+    round_started_at: Option<Instant>,
     current: Option<CurrentPhoto>,
     current_video: Option<CurrentVideo>,
     last_shown: Option<PathBuf>,
@@ -87,16 +84,21 @@ struct PhotoRoulette {
     scan: Option<ScanState>,
     last_roots: Vec<PathBuf>,
     show_ffmpeg_dialog: bool,
+    show_options_dialog: bool,
     notice: Option<Notice>,
     restart_icon: egui::TextureHandle,
+    auto_deal_deadline: Option<Instant>,
+    geometry_dirty: bool,
+    last_geometry_save: Instant,
     smoke_test: Option<SmokeTest>,
 }
 
 impl PhotoRoulette {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_folder: Option<PathBuf>,
+        initial_paths: Vec<PathBuf>,
         smoke_test: bool,
+        settings: Settings,
     ) -> Self {
         theme::install(&cc.egui_ctx);
         cc.egui_ctx
@@ -117,7 +119,6 @@ impl PhotoRoulette {
             egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
         );
 
-        let settings = Settings::load();
         if let Some(ffmpeg) = settings.ffmpeg_path.as_ref().filter(|path| path.is_file()) {
             video::set_custom_ffmpeg(Some(ffmpeg.clone()));
         }
@@ -126,18 +127,18 @@ impl PhotoRoulette {
         } else {
             0.85
         };
-        let startup_folder = if smoke_test {
-            initial_folder
+        let startup_roots = if smoke_test || !initial_paths.is_empty() {
+            initial_paths
         } else {
-            initial_folder.or_else(|| {
-                settings
-                    .last_folder
-                    .as_ref()
-                    .filter(|path| path.exists())
-                    .cloned()
-            })
+            settings
+                .last_folder
+                .as_ref()
+                .filter(|path| path.exists())
+                .cloned()
+                .into_iter()
+                .collect()
         };
-        let expect_media = startup_folder.is_some();
+        let expect_media = !startup_roots.is_empty();
         let smoke_test = smoke_test.then(|| SmokeTest {
             started: Instant::now(),
             ticks: 0,
@@ -148,8 +149,11 @@ impl PhotoRoulette {
 
         let (tx, rx) = channel();
         let mut app = Self {
+            all_library: Vec::new(),
+            excluded_paths: HashSet::new(),
             library: Vec::new(),
             round: None,
+            round_started_at: None,
             current: None,
             current_video: None,
             last_shown: None,
@@ -164,16 +168,81 @@ impl PhotoRoulette {
             scan: None,
             last_roots: Vec::new(),
             show_ffmpeg_dialog: false,
+            show_options_dialog: false,
             notice: None,
             restart_icon,
+            auto_deal_deadline: None,
+            geometry_dirty: false,
+            last_geometry_save: Instant::now(),
             smoke_test,
         };
 
-        if let Some(folder) = startup_folder {
-            app.start_scan(vec![folder], &cc.egui_ctx);
+        if !startup_roots.is_empty() {
+            app.start_scan(startup_roots, &cc.egui_ctx);
         }
 
         app
+    }
+
+    fn min_suspense(&self) -> Duration {
+        if self.settings.dramatic_suspense && self.smoke_test.is_none() {
+            MIN_SUSPENSE
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn active_folder(&self) -> Option<&Path> {
+        if self.last_roots.len() == 1 && self.last_roots[0].is_dir() {
+            Some(self.last_roots[0].as_path())
+        } else {
+            None
+        }
+    }
+
+    fn current_path(&self) -> Option<&Path> {
+        self.current_video
+            .as_ref()
+            .map(|video| video.path.as_path())
+            .or_else(|| self.current.as_ref().map(|photo| photo.path.as_path()))
+    }
+
+    fn reset_auto_deal(&mut self) {
+        self.auto_deal_deadline = self
+            .settings
+            .auto_deal_secs
+            .map(|secs| Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn flush_round_elapsed(&mut self) {
+        if let (Some(round), Some(started)) = (self.round.as_mut(), self.round_started_at.take()) {
+            round.elapsed_secs += started.elapsed().as_secs_f64();
+            self.round_started_at = Some(Instant::now());
+        }
+    }
+
+    fn persist_session(&mut self) {
+        if self.smoke_test.is_some() || !self.settings.resume_round {
+            return;
+        }
+        let Some(folder) = self.active_folder().map(Path::to_path_buf) else {
+            return;
+        };
+        self.flush_round_elapsed();
+        let Some(round) = self.round.clone() else {
+            return;
+        };
+        if round.is_complete() {
+            SavedRound::clear();
+            return;
+        }
+        let saved = SavedRound {
+            folder,
+            media_filter: self.settings.media_filter,
+            last_shown: self.last_shown.clone(),
+            round,
+        };
+        saved.save();
     }
 
     fn start_scan(&mut self, roots: Vec<PathBuf>, ctx: &egui::Context) {
@@ -184,8 +253,12 @@ impl PhotoRoulette {
         if let Some(scan) = self.scan.take() {
             scan.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(video) = self.current_video.as_mut() {
+            video.pause();
+        }
         self.pending = None;
         self.pending_video = None;
+        self.auto_deal_deadline = None;
         self.show_ffmpeg_dialog = false;
 
         let generation = self.generation.wrapping_add(1);
@@ -210,8 +283,8 @@ impl PhotoRoulette {
 
         match spawn {
             Ok(_) => {
-                self.last_roots = roots;
                 self.scan = Some(ScanState {
+                    roots,
                     rx,
                     cancel,
                     found,
@@ -253,9 +326,9 @@ impl PhotoRoulette {
             return;
         };
 
-        self.scan = None;
+        let roots = self.scan.take().expect("scan state was just checked").roots;
         match result {
-            Ok(library) => self.apply_library(library, ctx),
+            Ok(library) => self.apply_library(roots, library, ctx),
             Err(loader::ScanError::Cancelled) => {}
             Err(loader::ScanError::Message(message)) => {
                 self.notify(ctx, NoticeKind::Error, message);
@@ -264,18 +337,43 @@ impl PhotoRoulette {
         ctx.request_repaint();
     }
 
-    fn apply_library(&mut self, library: loader::MediaLibrary, ctx: &egui::Context) {
-        let mut media = library.media;
-        let had_videos = media.iter().any(|path| loader::is_video_file(path));
+    fn filtered_media(&self, source: &[PathBuf]) -> Vec<PathBuf> {
+        let ffmpeg_ok = video::is_available();
+        source
+            .iter()
+            .filter(|path| !self.excluded_paths.contains(*path))
+            .filter(|path| {
+                let is_video = loader::is_video_file(path);
+                if is_video && !ffmpeg_ok {
+                    return false;
+                }
+                match self.settings.media_filter {
+                    MediaFilter::All => true,
+                    MediaFilter::Photos => !is_video,
+                    MediaFilter::Videos => is_video,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn apply_library(
+        &mut self,
+        roots: Vec<PathBuf>,
+        library: loader::MediaLibrary,
+        ctx: &egui::Context,
+    ) {
+        let mut all = library.media;
+        let had_videos = all.iter().any(|path| loader::is_video_file(path));
         let skipped_videos = if video::is_available() {
             0
         } else {
-            let before = media.len();
-            media.retain(|path| !loader::is_video_file(path));
-            before - media.len()
+            let before = all.len();
+            all.retain(|path| !loader::is_video_file(path));
+            before - all.len()
         };
 
-        if media.is_empty() {
+        if all.is_empty() {
             self.notify(
                 ctx,
                 NoticeKind::Error,
@@ -291,15 +389,47 @@ impl PhotoRoulette {
             return;
         }
 
+        self.last_roots = roots;
+        self.all_library = all;
+        self.excluded_paths.clear();
+        let filtered = self.filtered_media(&self.all_library);
+
+        if filtered.is_empty() {
+            // Fall back to ALL so the user isn't stuck with an empty deck after changing folders.
+            self.settings.media_filter = MediaFilter::All;
+            self.settings.save();
+            self.library = self.filtered_media(&self.all_library);
+        } else {
+            self.library = filtered;
+        }
+
         self.pending = None;
         self.pending_video = None;
         self.current = None;
         self.current_video = None;
         self.last_shown = None;
         self.round = None;
+        self.round_started_at = None;
         self.history.clear();
-        self.library = media;
-        self.start_round();
+        self.auto_deal_deadline = None;
+
+        let mut resumed = false;
+        if self.smoke_test.is_none()
+            && self.settings.resume_round
+            && let Some(folder) = self.active_folder()
+            && let Some(saved) = SavedRound::load()
+            && saved.folder == folder
+            && saved.media_filter == self.settings.media_filter
+            && let Some(restored) = saved.round.sanitized_for_library(&self.library)
+        {
+            self.last_shown = saved.last_shown;
+            self.round = Some(restored);
+            self.round_started_at = Some(Instant::now());
+            resumed = true;
+        }
+        if !resumed {
+            self.start_round();
+        }
 
         let images = self
             .library
@@ -320,6 +450,12 @@ impl PhotoRoulette {
             (n, 1) => format!("Loaded {n} photos and 1 video."),
             (n, m) => format!("Loaded {n} photos and {m} videos."),
         };
+        if resumed && let Some(round) = &self.round {
+            message.push_str(&format!(
+                " Resumed round {} ({}/{}).",
+                round.number, round.dealt, round.total
+            ));
+        }
         let skipped = library.skipped + skipped_videos;
         if skipped > 0 {
             message.push_str(&format!(
@@ -338,12 +474,56 @@ impl PhotoRoulette {
         }
         self.notify(ctx, NoticeKind::Info, message);
 
-        if self.smoke_test.is_none() && self.last_roots.len() == 1 && self.last_roots[0].is_dir() {
-            self.settings.last_folder = Some(self.last_roots[0].clone());
+        if self.smoke_test.is_none()
+            && let Some(folder) = self.active_folder().map(Path::to_path_buf)
+        {
+            self.settings.record_recent_folder(folder);
             self.settings.save();
         }
 
         ctx.request_repaint();
+    }
+
+    fn reapply_filter(&mut self, ctx: &egui::Context) {
+        let filtered = self.filtered_media(&self.all_library);
+        if !self.all_library.is_empty() && filtered.is_empty() {
+            self.notify(
+                ctx,
+                NoticeKind::Error,
+                format!(
+                    "No {} found in this folder.",
+                    self.settings.media_filter.label().to_ascii_lowercase()
+                ),
+            );
+            self.settings.media_filter = MediaFilter::All;
+            self.settings.save();
+            return;
+        }
+        self.settings.save();
+        if self.all_library.is_empty() {
+            return;
+        }
+
+        self.library = filtered;
+        self.pending = None;
+        self.pending_video = None;
+        self.current = None;
+        self.current_video = None;
+        self.last_shown = None;
+        self.history.clear();
+        self.auto_deal_deadline = None;
+        self.round = None;
+        self.start_round();
+        SavedRound::clear();
+        self.notify(
+            ctx,
+            NoticeKind::Info,
+            format!(
+                "Showing {} ({} items).",
+                self.settings.media_filter.label().to_ascii_lowercase(),
+                self.library.len()
+            ),
+        );
     }
 
     fn open_import(&mut self, ctx: &egui::Context) {
@@ -359,6 +539,7 @@ impl PhotoRoulette {
     fn start_round(&mut self) {
         if self.library.is_empty() {
             self.round = None;
+            self.round_started_at = None;
             return;
         }
 
@@ -370,6 +551,22 @@ impl PhotoRoulette {
             self.last_shown.as_deref(),
             &mut rng,
         ));
+        self.round_started_at = Some(Instant::now());
+    }
+
+    fn reset_round(&mut self, ctx: &egui::Context) {
+        self.pending = None;
+        self.pending_video = None;
+        self.current = None;
+        self.current_video = None;
+        self.last_shown = None;
+        self.history.clear();
+        self.round = None;
+        self.start_round();
+        self.auto_deal_deadline = None;
+        SavedRound::clear();
+        self.notify(ctx, NoticeKind::Info, "Fresh round shuffled.".to_owned());
+        ctx.request_repaint();
     }
 
     fn deal(&mut self, ctx: &egui::Context) {
@@ -379,6 +576,18 @@ impl PhotoRoulette {
 
         if self.library.is_empty() {
             self.open_import(ctx);
+            return;
+        }
+
+        // If the user stepped back in history, Space/Deal steps forward through
+        // those already-seen items before drawing a brand new card.
+        if let Some((pos, path)) = self.history.next() {
+            let intent = LoadIntent {
+                counts_as_dealt: false,
+                record_history: false,
+                history_pos: Some(pos),
+            };
+            self.load_path(path, intent, 0.0, ctx);
             return;
         }
 
@@ -415,6 +624,88 @@ impl PhotoRoulette {
         self.load_path(path, intent, 0.0, ctx);
     }
 
+    fn exclude_current(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let name = display_name(&path);
+        self.excluded_paths.insert(path.clone());
+        self.library.retain(|item| item != &path);
+        self.history.remove(&path);
+        if let Some(round) = self.round.as_mut() {
+            round.remove_pending(&path);
+            round.mark_excluded_current();
+        }
+        self.current = None;
+        self.current_video = None;
+        self.auto_deal_deadline = None;
+
+        if self.library.is_empty() {
+            self.round = None;
+            self.round_started_at = None;
+            self.history.clear();
+            SavedRound::clear();
+            self.notify(
+                ctx,
+                NoticeKind::Info,
+                format!("Skipped {name}. Deck is now empty."),
+            );
+        } else {
+            self.notify(
+                ctx,
+                NoticeKind::Info,
+                format!("Skipped {name} for this session."),
+            );
+            self.persist_session();
+            self.deal(ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    fn reveal_current(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Err(error) = platform::reveal_in_file_manager(&path) {
+            self.notify(ctx, NoticeKind::Error, error);
+        }
+    }
+
+    fn copy_current_photo(&mut self, ctx: &egui::Context) {
+        let Some(photo) = self.current.as_ref() else {
+            if self.current_video.is_some() {
+                self.notify(
+                    ctx,
+                    NoticeKind::Info,
+                    "Copying only works for photos right now.".to_owned(),
+                );
+            }
+            return;
+        };
+
+        let image = photo
+            .current_frame_image()
+            .map(Ok)
+            .unwrap_or_else(|| loader::load_photo(&photo.path).map(|loaded| loaded.image));
+        match image {
+            Ok(color_image) => {
+                ctx.copy_image(color_image);
+                self.notify(
+                    ctx,
+                    NoticeKind::Info,
+                    "Copied photo to clipboard.".to_owned(),
+                );
+            }
+            Err(error) => {
+                self.notify(
+                    ctx,
+                    NoticeKind::Error,
+                    format!("Couldn't copy photo: {error}"),
+                );
+            }
+        }
+    }
+
     fn load_path(
         &mut self,
         path: PathBuf,
@@ -424,12 +715,21 @@ impl PhotoRoulette {
     ) {
         self.current = None;
         self.current_video = None;
+        self.auto_deal_deadline = None;
 
         if loader::is_video_file(&path) {
-            match PendingVideo::start(path.clone(), intent, start_offset) {
+            match PendingVideo::start(path.clone(), intent, start_offset, None, None) {
                 Ok(pending) => self.pending_video = Some(pending),
                 Err(error) => {
-                    self.handle_media_failure(path, error, ctx);
+                    if intent.counts_as_dealt {
+                        self.handle_media_failure(path, error, ctx);
+                    } else {
+                        self.notify(
+                            ctx,
+                            NoticeKind::Error,
+                            format!("Couldn't reopen {}.", display_name(&path)),
+                        );
+                    }
                     return;
                 }
             }
@@ -459,11 +759,19 @@ impl PhotoRoulette {
 
             if let Err(error) = spawn_result {
                 self.pending = None;
-                self.handle_media_failure(
-                    path,
-                    format!("could not start image decoder: {error}"),
-                    ctx,
-                );
+                if intent.counts_as_dealt {
+                    self.handle_media_failure(
+                        path,
+                        format!("could not start image decoder: {error}"),
+                        ctx,
+                    );
+                } else {
+                    self.notify(
+                        ctx,
+                        NoticeKind::Error,
+                        format!("Couldn't reopen {}.", display_name(&path)),
+                    );
+                }
                 return;
             }
         }
@@ -474,6 +782,7 @@ impl PhotoRoulette {
     fn handle_media_failure(&mut self, path: PathBuf, error: String, ctx: &egui::Context) {
         eprintln!("Photo Roulette: could not open {}: {error}", path.display());
 
+        self.all_library.retain(|media| media != &path);
         self.library.retain(|media| media != &path);
         self.history.remove(&path);
         if let Some(round) = self.round.as_mut() {
@@ -482,7 +791,9 @@ impl PhotoRoulette {
 
         if self.library.is_empty() {
             self.round = None;
+            self.round_started_at = None;
             self.history.clear();
+            SavedRound::clear();
             self.notify(
                 ctx,
                 NoticeKind::Error,
@@ -490,6 +801,7 @@ impl PhotoRoulette {
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Title("Photo Roulette".to_owned()));
         } else {
+            self.persist_session();
             self.notify(
                 ctx,
                 NoticeKind::Error,
@@ -514,7 +826,8 @@ impl PhotoRoulette {
             return;
         };
 
-        if pending.result.is_none() || pending.started.elapsed() < MIN_SUSPENSE {
+        let suspense = self.min_suspense();
+        if pending.result.is_none() || pending.started.elapsed() < suspense {
             ctx.request_repaint_after(Duration::from_millis(33));
             return;
         }
@@ -531,22 +844,40 @@ impl PhotoRoulette {
                     egui::TextureOptions::LINEAR
                         .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 );
+                let animation = loaded.animation.map(AnimationState::new);
 
                 self.current = Some(CurrentPhoto {
                     texture,
                     path: pending.path.clone(),
                     revealed_at: Instant::now(),
+                    animation,
                 });
-                self.apply_load_intent(&pending.path, intent);
+                self.apply_load_intent(&pending.path, false, intent);
                 self.last_shown = Some(pending.path);
+                self.reset_auto_deal();
+                self.persist_session();
 
                 ctx.request_repaint();
             }
-            Err(error) => self.handle_media_failure(pending.path, error, ctx),
+            Err(error) => {
+                if intent.counts_as_dealt {
+                    self.handle_media_failure(pending.path, error, ctx);
+                } else {
+                    eprintln!(
+                        "Photo Roulette: could not reopen {}: {error}",
+                        pending.path.display()
+                    );
+                    self.notify(
+                        ctx,
+                        NoticeKind::Error,
+                        format!("Couldn't reopen {}.", display_name(&pending.path)),
+                    );
+                }
+            }
         }
     }
 
-    fn apply_load_intent(&mut self, path: &Path, intent: LoadIntent) {
+    fn apply_load_intent(&mut self, path: &Path, is_video: bool, intent: LoadIntent) {
         if intent.record_history {
             self.history.record(path.to_path_buf());
         } else if let Some(pos) = intent.history_pos {
@@ -555,11 +886,12 @@ impl PhotoRoulette {
         if intent.counts_as_dealt
             && let Some(round) = self.round.as_mut()
         {
-            round.mark_dealt();
+            round.mark_dealt(is_video);
         }
     }
 
     fn poll_video_load(&mut self, ctx: &egui::Context) {
+        let suspense = self.min_suspense();
         let Some(pending) = self.pending_video.as_mut() else {
             return;
         };
@@ -595,7 +927,7 @@ impl PhotoRoulette {
 
         let ready = pending.info.is_some() && pending.first_frame.is_some();
         let suspense_done =
-            !pending.intent.counts_as_dealt || pending.started.elapsed() >= MIN_SUSPENSE;
+            !pending.intent.counts_as_dealt || pending.started.elapsed() >= suspense;
         if pending.error.is_none() && (!ready || !suspense_done) {
             ctx.request_repaint_after(Duration::from_millis(33));
             return;
@@ -610,6 +942,9 @@ impl PhotoRoulette {
             if intent.counts_as_dealt {
                 self.handle_media_failure(pending.path.clone(), error, ctx);
             } else {
+                if let Some(video) = self.current_video.as_mut() {
+                    video.cancel_scrub();
+                }
                 eprintln!("Photo Roulette: video load failed: {error}");
                 self.notify(
                     ctx,
@@ -620,7 +955,7 @@ impl PhotoRoulette {
             return;
         }
 
-        let (Some(mut info), Some(first_frame), Some(rx)) = (
+        let (Some(info), Some(first_frame), Some(rx)) = (
             pending.info.take(),
             pending.first_frame.take(),
             pending.rx.take(),
@@ -632,6 +967,9 @@ impl PhotoRoulette {
                     ctx,
                 );
             } else {
+                if let Some(video) = self.current_video.as_mut() {
+                    video.cancel_scrub();
+                }
                 self.notify(
                     ctx,
                     NoticeKind::Error,
@@ -647,16 +985,20 @@ impl PhotoRoulette {
             egui::TextureOptions::LINEAR,
         );
         let now = Instant::now();
-        let audio_path = info.audio_path.take();
-        let audio = audio_path
-            .as_deref()
-            .and_then(|path| video::play_audio(path, self.settings.volume));
+        let audio_cache = info.audio;
+        let audio = audio_cache.as_ref().and_then(|audio| {
+            video::play_audio(&audio.path, pending.start_offset, self.settings.volume)
+        });
+        let cancel = Arc::clone(&pending.cancel);
+        // Prevent PendingVideo::drop from cancelling the stream we just promoted.
+        pending.cancel = Arc::new(AtomicBool::new(false));
 
         self.current_video = Some(CurrentVideo {
             texture,
             path: pending.path.clone(),
             duration: info.duration,
             rx,
+            cancel,
             started_at: now,
             next_frame_due: now + Duration::from_secs_f64(1.0 / 30.0),
             base_offset: pending.start_offset,
@@ -666,10 +1008,12 @@ impl PhotoRoulette {
             scrub_target: None,
             error: None,
             audio,
-            audio_path,
+            audio_cache,
         });
-        self.apply_load_intent(&pending.path, intent);
+        self.apply_load_intent(&pending.path, true, intent);
         self.last_shown = Some(pending.path.clone());
+        self.reset_auto_deal();
+        self.persist_session();
 
         ctx.request_repaint();
     }
@@ -678,13 +1022,20 @@ impl PhotoRoulette {
         if self.pending.is_some() || self.pending_video.is_some() {
             return;
         }
-        let Some(path) = self.current_video.as_ref().map(|video| video.path.clone()) else {
+        let Some((path, audio_cache, duration)) = self.current_video.as_ref().map(|video| {
+            (
+                video.path.clone(),
+                video.audio_cache.clone(),
+                video.duration,
+            )
+        }) else {
             return;
         };
 
-        match PendingVideo::start(path, LoadIntent::default(), 0.0) {
+        match PendingVideo::start(path, LoadIntent::default(), 0.0, audio_cache, duration) {
             Ok(pending) => {
                 if let Some(video) = self.current_video.as_mut() {
+                    video.cancel_scrub();
                     video.pause();
                 }
                 self.pending_video = Some(pending);
@@ -702,19 +1053,32 @@ impl PhotoRoulette {
     }
 
     fn seek_video(&mut self, ctx: &egui::Context, target: f64) {
-        if self.pending.is_some() || self.pending_video.is_some() {
+        if self.pending.is_some() {
             return;
         }
-        let Some(video) = &self.current_video else {
+        let Some((path, audio_cache, duration)) = self.current_video.as_ref().map(|video| {
+            (
+                video.path.clone(),
+                video.audio_cache.clone(),
+                video.duration,
+            )
+        }) else {
             return;
         };
-        let path = video.path.clone();
-        let target = match video.duration {
+        let target = match duration {
             Some(duration) => target.clamp(0.0, (duration - 0.15).max(0.0)),
             None => target.max(0.0),
         };
 
-        match PendingVideo::start(path, LoadIntent::default(), target) {
+        // Always clear scrub state so a failed seek can never lock up controls.
+        if let Some(video) = self.current_video.as_mut() {
+            video.cancel_scrub();
+        }
+
+        // Cancel any previous in-flight seek so rapid arrow presses stay snappy.
+        self.pending_video = None;
+
+        match PendingVideo::start(path, LoadIntent::default(), target, audio_cache, duration) {
             Ok(pending) => {
                 if let Some(video) = self.current_video.as_mut() {
                     video.pause();
@@ -733,13 +1097,21 @@ impl PhotoRoulette {
         }
     }
 
-    fn update_current_video(&mut self, ctx: &egui::Context) {
+    fn update_current_media(&mut self, ctx: &egui::Context) {
+        if let Some(photo) = self.current.as_mut() {
+            photo.update(ctx);
+        }
+
         let mut error = None;
+        let mut should_loop = false;
         if let Some(video) = self.current_video.as_mut() {
+            let was_ended = video.ended;
             video.update(ctx);
             error = video.error.take();
             if error.is_some() {
                 video.stop_audio();
+            } else if !was_ended && video.ended && self.settings.loop_videos {
+                should_loop = true;
             }
         }
 
@@ -750,6 +1122,86 @@ impl PhotoRoulette {
                 NoticeKind::Error,
                 "This video couldn't play all the way through.".to_owned(),
             );
+        } else if should_loop {
+            self.replay_video(ctx);
+        }
+    }
+
+    fn update_auto_deal(&mut self, ctx: &egui::Context) {
+        let Some(secs) = self.settings.auto_deal_secs else {
+            self.auto_deal_deadline = None;
+            return;
+        };
+        if self.smoke_test.is_some()
+            || self.scan.is_some()
+            || self.pending.is_some()
+            || self.pending_video.is_some()
+            || self.show_ffmpeg_dialog
+            || self.show_options_dialog
+            || self.library.is_empty()
+            || self.current_path().is_none()
+        {
+            return;
+        }
+        // Let videos finish playing before auto-dealing, unless paused.
+        if let Some(video) = &self.current_video
+            && (!video.ended || video.scrubbing || self.settings.loop_videos)
+        {
+            self.auto_deal_deadline = Some(Instant::now() + Duration::from_secs(secs));
+            return;
+        }
+        let Some(deadline) = self.auto_deal_deadline else {
+            self.auto_deal_deadline = Some(Instant::now() + Duration::from_secs(secs));
+            return;
+        };
+        if Instant::now() >= deadline {
+            self.deal(ctx);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        if self.smoke_test.is_some() {
+            return;
+        }
+        let (fullscreen, maximized, inner_rect, outer_rect) = ctx.input(|input| {
+            let vp = input.viewport();
+            (
+                vp.fullscreen.unwrap_or(false),
+                vp.maximized.unwrap_or(false),
+                vp.inner_rect,
+                vp.outer_rect,
+            )
+        });
+        if fullscreen {
+            return;
+        }
+
+        if self.settings.window_maximized != maximized {
+            self.settings.window_maximized = maximized;
+            self.geometry_dirty = true;
+        }
+        if !maximized {
+            if let Some(rect) = inner_rect {
+                let size = [rect.width().round(), rect.height().round()];
+                if self.settings.window_size != Some(size) && size[0] >= 400.0 && size[1] >= 300.0 {
+                    self.settings.window_size = Some(size);
+                    self.geometry_dirty = true;
+                }
+            }
+            if let Some(rect) = outer_rect {
+                let pos = [rect.min.x.round(), rect.min.y.round()];
+                if self.settings.window_pos != Some(pos) {
+                    self.settings.window_pos = Some(pos);
+                    self.geometry_dirty = true;
+                }
+            }
+        }
+        if self.geometry_dirty && self.last_geometry_save.elapsed() > Duration::from_secs(2) {
+            self.settings.save();
+            self.geometry_dirty = false;
+            self.last_geometry_save = Instant::now();
         }
     }
 
@@ -779,6 +1231,18 @@ impl PhotoRoulette {
             self.start_scan(dropped, ctx);
         }
 
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape && (self.show_options_dialog || self.show_ffmpeg_dialog) {
+            self.show_options_dialog = false;
+            self.show_ffmpeg_dialog = false;
+            return;
+        }
+
+        // Ignore stage shortcuts while a modal dialog is open.
+        if self.show_ffmpeg_dialog || self.show_options_dialog {
+            return;
+        }
+
         let focused = ctx.memory(|memory| memory.focused().is_some());
         let (
             space,
@@ -789,6 +1253,9 @@ impl PhotoRoulette {
             seek_left,
             seek_right,
             fullscreen_key,
+            reveal_key,
+            copy_key,
+            exclude_key,
             open_key,
             fullscreen_now,
         ) = ctx.input(|input| {
@@ -801,6 +1268,9 @@ impl PhotoRoulette {
                 input.key_pressed(egui::Key::ArrowLeft) && input.modifiers.is_none(),
                 input.key_pressed(egui::Key::ArrowRight) && input.modifiers.is_none(),
                 input.key_pressed(egui::Key::F) && input.modifiers.is_none(),
+                input.key_pressed(egui::Key::E) && input.modifiers.is_none(),
+                input.key_pressed(egui::Key::C) && input.modifiers.is_none(),
+                input.key_pressed(egui::Key::X) && input.modifiers.is_none(),
                 input.modifiers.command && input.key_pressed(egui::Key::O),
                 input.viewport().fullscreen.unwrap_or(false),
             )
@@ -818,13 +1288,29 @@ impl PhotoRoulette {
             self.replay_video(ctx);
         }
 
-        if pause_key && let Some(video) = self.current_video.as_mut() {
-            video.toggle_pause();
-            ctx.request_repaint();
+        if pause_key {
+            if self.current_video.as_ref().is_some_and(|v| v.ended) {
+                self.replay_video(ctx);
+            } else if let Some(video) = self.current_video.as_mut() {
+                video.toggle_pause();
+                ctx.request_repaint();
+            }
         }
 
         if mute_key {
             self.toggle_mute();
+        }
+
+        if reveal_key {
+            self.reveal_current(ctx);
+        }
+
+        if copy_key {
+            self.copy_current_photo(ctx);
+        }
+
+        if exclude_key {
+            self.exclude_current(ctx);
         }
 
         if previous_key && !focused {
@@ -833,7 +1319,6 @@ impl PhotoRoulette {
 
         if (seek_left || seek_right)
             && self.pending.is_none()
-            && self.pending_video.is_none()
             && let Some(video) = &self.current_video
             && !video.scrubbing
         {
@@ -1060,6 +1545,20 @@ impl PhotoRoulette {
                             .color(TEXT)
                             .extra_letter_spacing(0.7),
                     );
+                    if self.settings.media_filter != MediaFilter::All {
+                        ui.label(
+                            RichText::new(format!("· {}", self.settings.media_filter.label()))
+                                .font(theme::bold_font(10.0))
+                                .color(MUTED),
+                        );
+                    }
+                    if let Some(secs) = self.settings.auto_deal_secs {
+                        ui.label(
+                            RichText::new(format!("· AUTO {secs}S"))
+                                .font(theme::bold_font(10.0))
+                                .color(MUTED),
+                        );
+                    }
                 }
                 None => {
                     ui.label(
@@ -1082,6 +1581,14 @@ impl PhotoRoulette {
                 if fullscreen_response.clicked() {
                     fullscreen_response.surrender_focus();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                }
+
+                ui.add_space(6.0);
+
+                let options_btn = text_button(ui, "OPTIONS");
+                if options_btn.clicked() {
+                    options_btn.surrender_focus();
+                    self.show_options_dialog = !self.show_options_dialog;
                 }
 
                 ui.add_space(8.0);
@@ -1148,6 +1655,8 @@ impl PhotoRoulette {
             "SHUFFLING…"
         } else if self.library.is_empty() {
             "CHOOSE A FOLDER"
+        } else if self.history.next().is_some() {
+            "DEAL THE NEXT ONE"
         } else if self.round.as_ref().is_some_and(Round::is_complete) {
             "START A NEW ROUND"
         } else if self.round.as_ref().is_none_or(|round| round.dealt == 0) {
@@ -1179,7 +1688,7 @@ impl PhotoRoulette {
         } else if self.round.as_ref().is_some_and(Round::is_complete) {
             "EVERY ITEM GOT ITS MOMENT · NEW ROUND = FRESH SHUFFLE"
         } else {
-            "NO REPEATS IN A ROUND · SPACE TO DEAL · F FOR FULL SCREEN"
+            "SPACE NEXT · BACKSPACE BACK · E REVEAL · C COPY · X SKIP · F FULL SCREEN"
         }
     }
 
@@ -1283,181 +1792,84 @@ impl PhotoRoulette {
                     draw_empty(&painter, card, self.library.len(), self.round.as_ref());
                 }
 
-                self.draw_notice(&painter, card, ctx);
+                dialogs::draw_notice(&mut self.notice, &painter, card, ctx);
             });
     }
 
-    fn ffmpeg_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_ffmpeg_dialog {
-            return;
-        }
-
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("VIDEO NEEDS FFMPEG")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(440.0);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Videos are decoded by ffmpeg. Photos already work without it.")
-                        .font(theme::body_font(13.0))
-                        .color(TEXT),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(video::install_hint())
-                        .font(theme::body_font(12.0))
-                        .color(MUTED),
-                );
-                ui.add_space(14.0);
-
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, "LOCATE FFMPEG…", vec2(190.0, 38.0)).clicked() {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Choose the ffmpeg executable")
-                            .pick_file();
-                        if let Some(path) = picked {
-                            if video::validate_ffmpeg(&path) {
-                                video::set_custom_ffmpeg(Some(path.clone()));
-                                self.settings.ffmpeg_path = Some(path);
-                                self.settings.save();
-                                self.show_ffmpeg_dialog = false;
-                                close = true;
-                                let roots = self.last_roots.clone();
-                                if !roots.is_empty() {
-                                    self.start_scan(roots, ctx);
-                                }
-                            } else {
-                                self.notify(
-                                    ctx,
-                                    NoticeKind::Error,
-                                    "That file doesn't look like a working ffmpeg executable."
-                                        .to_owned(),
-                                );
-                            }
-                        }
-                    }
-
-                    ui.hyperlink_to(
-                        RichText::new("DOWNLOAD FFMPEG")
-                            .font(theme::bold_font(10.5))
-                            .color(ACCENT),
-                        "https://ffmpeg.org/download.html",
-                    );
-                });
-
-                ui.add_space(8.0);
-                if text_button(ui, "NOT NOW").clicked() {
-                    close = true;
+    fn render_dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_ffmpeg_dialog {
+            match dialogs::draw_ffmpeg_dialog(ctx) {
+                FfmpegDialogAction::None => {}
+                FfmpegDialogAction::Close => {
+                    self.show_ffmpeg_dialog = false;
                 }
-            });
-
-        if close || !open {
-            self.show_ffmpeg_dialog = false;
-        }
-    }
-
-    fn draw_notice(&mut self, painter: &egui::Painter, card: egui::Rect, ctx: &egui::Context) {
-        let now = ctx.input(|input| input.time);
-        let Some(notice) = &self.notice else {
-            return;
-        };
-
-        if now >= notice.until {
-            self.notice = None;
-            return;
-        }
-
-        let fade = ((notice.until - now) / 0.45).clamp(0.0, 1.0) as f32;
-        let (background, border, foreground) = match notice.kind {
-            NoticeKind::Info => (
-                Color32::from_rgb(25, 25, 34),
-                BORDER,
-                Color32::from_rgb(238, 235, 229),
-            ),
-            NoticeKind::Error => (
-                Color32::from_rgb(48, 23, 30),
-                Color32::from_rgb(118, 49, 64),
-                Color32::from_rgb(255, 199, 209),
-            ),
-        };
-
-        let font = theme::body_font(12.0);
-        let galley =
-            painter.layout_no_wrap(notice.text.clone(), font, fade_color(foreground, fade));
-        let size = galley.size() + vec2(24.0, 12.0);
-        let rect = egui::Rect::from_center_size(
-            pos2(card.center().x, card.top() + 20.0 + size.y * 0.5),
-            size,
-        );
-
-        painter.rect(
-            rect,
-            CornerRadius::same(9),
-            fade_color(background, fade),
-            Stroke::new(1.0_f32, fade_color(border, fade)),
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            rect.min + vec2(12.0, 6.0),
-            galley,
-            fade_color(foreground, fade),
-        );
-
-        ctx.request_repaint_after(Duration::from_millis(50));
-    }
-
-    fn drop_overlay(&self, ctx: &egui::Context) {
-        let hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
-        if !hovering {
-            return;
+                FfmpegDialogAction::Configured(path) => {
+                    video::set_custom_ffmpeg(Some(path.clone()));
+                    self.settings.ffmpeg_path = Some(path);
+                    self.settings.save();
+                    self.show_ffmpeg_dialog = false;
+                    let roots = self.last_roots.clone();
+                    if !roots.is_empty() {
+                        self.start_scan(roots, ctx);
+                    }
+                }
+                FfmpegDialogAction::Invalid => {
+                    self.notify(
+                        ctx,
+                        NoticeKind::Error,
+                        "That file doesn't look like a working ffmpeg executable.".to_owned(),
+                    );
+                }
+            }
         }
 
-        let screen = ctx.screen_rect();
-        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop-overlay")));
-        painter.rect_filled(
-            screen,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(8, 8, 12, 228),
-        );
-
-        let inner = screen.shrink(26.0);
-        painter.rect(
-            inner,
-            CornerRadius::same(24),
-            Color32::from_rgba_unmultiplied(255, 77, 109, 16),
-            Stroke::new(2.0_f32, ACCENT),
-            StrokeKind::Inside,
-        );
-
-        let center = screen.center();
-        painter.text(
-            center - vec2(0.0, 26.0),
-            Align2::CENTER_CENTER,
-            "DROP THE EVIDENCE",
-            theme::display_font(34.0),
-            TEXT,
-        );
-        painter.text(
-            center + vec2(0.0, 20.0),
-            Align2::CENTER_CENTER,
-            "A folder, or a pile of photos and videos. We'll take it from there.",
-            theme::body_font(14.0),
-            MUTED,
-        );
-        painter.text(
-            center + vec2(0.0, 44.0),
-            Align2::CENTER_CENTER,
-            "JPG · PNG · HEIC · WEBP · MP4 · MOV · WMV · and a few more",
-            theme::body_font(10.5),
-            MUTED_DIM,
-        );
-
-        ctx.request_repaint();
+        if self.show_options_dialog {
+            let has_current = self.current_path().is_some();
+            let current_is_photo = self.current.is_some();
+            let has_round = self.round.is_some();
+            match dialogs::draw_options_dialog(
+                ctx,
+                &mut self.show_options_dialog,
+                &mut self.settings,
+                has_current,
+                current_is_photo,
+                has_round,
+            ) {
+                OptionsAction::None => {}
+                OptionsAction::FilterChanged => self.reapply_filter(ctx),
+                OptionsAction::SettingsChanged => {
+                    if !self.settings.resume_round {
+                        SavedRound::clear();
+                    }
+                    self.settings.save();
+                    self.reset_auto_deal();
+                }
+                OptionsAction::ResetRound => {
+                    self.show_options_dialog = false;
+                    self.reset_round(ctx);
+                }
+                OptionsAction::OpenFolder(folder) => {
+                    self.show_options_dialog = false;
+                    self.start_scan(vec![folder], ctx);
+                }
+                OptionsAction::RevealCurrent => {
+                    self.show_options_dialog = false;
+                    self.reveal_current(ctx);
+                }
+                OptionsAction::CopyPhoto => {
+                    self.show_options_dialog = false;
+                    self.copy_current_photo(ctx);
+                }
+                OptionsAction::ExcludeCurrent => {
+                    self.show_options_dialog = false;
+                    self.exclude_current(ctx);
+                }
+                OptionsAction::OpenFfmpegDialog => {
+                    self.show_options_dialog = false;
+                    self.show_ffmpeg_dialog = true;
+                }
+            }
+        }
     }
 }
 
@@ -1466,15 +1878,26 @@ impl eframe::App for PhotoRoulette {
         self.poll_scan(ctx);
         self.poll_image_load(ctx);
         self.poll_video_load(ctx);
-        self.update_current_video(ctx);
+        self.update_current_media(ctx);
+        self.update_auto_deal(ctx);
+        self.track_window_geometry(ctx);
         self.handle_input(ctx);
 
         self.top_bar(ctx);
         self.bottom_bar(ctx);
         self.stage(ctx);
-        self.drop_overlay(ctx);
-        self.ffmpeg_dialog(ctx);
+        dialogs::draw_drop_overlay(ctx);
+        self.render_dialogs(ctx);
         self.smoke_test_tick(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.smoke_test.is_none() {
+            if self.geometry_dirty {
+                self.settings.save();
+            }
+            self.persist_session();
+        }
     }
 }
 
@@ -1491,63 +1914,55 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    let mut initial_folder = None;
-    let mut smoke_test = false;
-    for argument in std::env::args().skip(1) {
-        match argument.as_str() {
-            "-h" | "--help" => {
-                print_help();
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("photo-roulette {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--smoke-test" => smoke_test = true,
-            value if value.starts_with('-') => {
-                eprintln!("Unknown option: {value}\n");
-                print_help();
-                std::process::exit(2);
-            }
-            value => initial_folder = Some(PathBuf::from(value)),
+    let (initial_paths, smoke_test) = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(CliAction::PrintHelp) => {
+            cli::print_help();
+            return Ok(());
+        }
+        Ok(CliAction::PrintVersion) => {
+            println!("photo-roulette {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(CliAction::Run {
+            initial_paths,
+            smoke_test,
+        }) => (initial_paths, smoke_test),
+        Err(message) => {
+            eprintln!("{message}\n");
+            cli::print_help();
+            std::process::exit(2);
+        }
+    };
+
+    let settings = Settings::load();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(settings.window_size.unwrap_or([1000.0, 780.0]))
+        .with_min_inner_size([860.0, 640.0])
+        .with_icon(app_icon());
+    if !smoke_test {
+        if let Some([x, y]) = settings.window_pos {
+            viewport = viewport.with_position(pos2(x, y));
+        }
+        if settings.window_maximized {
+            viewport = viewport.with_maximized(true);
         }
     }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 780.0])
-            .with_min_inner_size([860.0, 640.0])
-            .with_icon(app_icon()),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "Photo Roulette",
         options,
-        Box::new(move |cc| Ok(Box::new(PhotoRoulette::new(cc, initial_folder, smoke_test)))),
+        Box::new(move |cc| {
+            Ok(Box::new(PhotoRoulette::new(
+                cc,
+                initial_paths,
+                smoke_test,
+                settings,
+            )))
+        }),
     )
-}
-
-fn print_help() {
-    println!(
-        "Photo Roulette {version}\n\
-         Deal photos and videos one at a time, with no repeats in a round.\n\n\
-         USAGE:\n\
-         \x20   photo-roulette [FOLDER]\n\n\
-         OPTIONS:\n\
-         \x20   -h, --help         Show this help\n\
-         \x20   -V, --version      Show the version\n\
-         \x20   --smoke-test       Open, verify startup, and exit (CI)\n\n\
-         CONTROLS:\n\
-         \x20   Space             Deal the next item\n\
-         \x20   Backspace         Go back to the previous item\n\
-         \x20   Click video       Pause / play\n\
-         \x20   Drag timeline     Seek\n\
-         \x20   Left / Right      Seek 5 seconds\n\
-         \x20   R                 Restart the current video\n\
-         \x20   M                 Mute / unmute\n\
-         \x20   F                 Toggle fullscreen\n\n\
-         Video playback needs ffmpeg. Photos work without it.",
-        version = env!("CARGO_PKG_VERSION")
-    );
 }

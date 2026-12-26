@@ -3,18 +3,28 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use eframe::egui::ColorImage;
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
 
 /// Photos larger than this are scaled down before they are uploaded as a
 /// texture. It keeps huge camera files from eating a silly amount of VRAM.
 const MAX_TEXTURE_DIMENSION: u32 = 3000;
+
+/// Keep animated GIF/WebP memory usage bounded on huge loops.
+const MAX_ANIMATION_DIMENSION: u32 = 1280;
+const MAX_ANIMATION_FRAMES: usize = 180;
+const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024;
+const MIN_FRAME_DELAY_MS: u64 = 20;
 
 /// Maximum folder depth to walk while looking for pictures.
 const MAX_SCAN_DEPTH: usize = 12;
@@ -29,8 +39,14 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     "mts", "m2ts", "ogv", "vob",
 ];
 
+pub struct AnimationFrame {
+    pub image: ColorImage,
+    pub delay: Duration,
+}
+
 pub struct LoadedPhoto {
     pub image: ColorImage,
+    pub animation: Option<Vec<AnimationFrame>>,
 }
 
 #[derive(Debug)]
@@ -141,14 +157,15 @@ pub fn collect_media_interruptible(
     })
 }
 
-/// Decode a photo (including EXIF rotation) and scale it down for display.
+/// Decode a photo (including EXIF rotation and animated GIF/WebP) and scale it
+/// down for display.
 pub fn load_photo(path: &Path) -> Result<LoadedPhoto, String> {
     if needs_transcode(path) {
         #[cfg(target_os = "macos")]
         {
-            let jpeg = convert_with_sips(path)?;
-            let result = decode_image(&jpeg);
-            let _ = fs::remove_file(&jpeg);
+            let png = convert_with_sips(path)?;
+            let result = decode_image(&png);
+            let _ = fs::remove_file(&png);
             return result;
         }
 
@@ -156,6 +173,10 @@ pub fn load_photo(path: &Path) -> Result<LoadedPhoto, String> {
         {
             return decode_with_ffmpeg(path);
         }
+    }
+
+    if let Some(animated) = try_load_animation(path) {
+        return Ok(animated);
     }
 
     decode_image(path)
@@ -192,6 +213,76 @@ fn needs_transcode(path: &Path) -> bool {
                 || extension.eq_ignore_ascii_case("heif")
                 || extension.eq_ignore_ascii_case("avif")
         })
+}
+
+fn try_load_animation(path: &Path) -> Option<LoadedPhoto> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let frames = match ext.as_str() {
+        "gif" => {
+            let decoder = GifDecoder::new(reader).ok()?;
+            collect_animation_frames(decoder.into_frames())?
+        }
+        "webp" => {
+            let decoder = WebPDecoder::new(reader).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            collect_animation_frames(decoder.into_frames())?
+        }
+        _ => return None,
+    };
+
+    if frames.len() <= 1 {
+        return None;
+    }
+
+    let first = frames[0].image.clone();
+    Some(LoadedPhoto {
+        image: first,
+        animation: Some(frames),
+    })
+}
+
+fn collect_animation_frames<'a>(frames: image::Frames<'a>) -> Option<Vec<AnimationFrame>> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for frame_result in frames {
+        if out.len() >= MAX_ANIMATION_FRAMES {
+            break;
+        }
+        let frame = frame_result.ok()?;
+        let delay_dur: Duration = frame.delay().into();
+        let delay = if delay_dur.as_millis() < MIN_FRAME_DELAY_MS as u128 {
+            Duration::from_millis(100)
+        } else {
+            delay_dur
+        };
+
+        let rgba = frame.into_buffer();
+        let dyn_img = DynamicImage::ImageRgba8(rgba);
+        let dyn_img = if dyn_img.width().max(dyn_img.height()) > MAX_ANIMATION_DIMENSION {
+            dyn_img.thumbnail(MAX_ANIMATION_DIMENSION, MAX_ANIMATION_DIMENSION)
+        } else {
+            dyn_img
+        };
+        let rgba = dyn_img.into_rgba8();
+        let frame_bytes = rgba.as_raw().len();
+        if total_bytes.saturating_add(frame_bytes) > MAX_ANIMATION_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(frame_bytes);
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        out.push(AnimationFrame {
+            image: ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+            delay,
+        });
+    }
+
+    if out.len() > 1 { Some(out) } else { None }
 }
 
 fn walk(
@@ -314,7 +405,10 @@ fn finish_image(image: DynamicImage) -> Result<LoadedPhoto, String> {
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
 
-    Ok(LoadedPhoto { image })
+    Ok(LoadedPhoto {
+        image,
+        animation: None,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -328,10 +422,23 @@ fn decode_with_ffmpeg(path: &Path) -> Result<LoadedPhoto, String> {
         );
     };
 
+    let scale_filter = format!(
+        "scale=w='min({MAX_TEXTURE_DIMENSION},iw)':h='min({MAX_TEXTURE_DIMENSION},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+    );
     let output = crate::video::ffmpeg_command(&ffmpeg)
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_filter,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -356,13 +463,19 @@ fn convert_with_sips(path: &Path) -> Result<PathBuf, String> {
 
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let output = std::env::temp_dir().join(format!(
-        "photo-roulette-{}-{unique}.jpg",
+        "photo-roulette-{}-{unique}.png",
         std::process::id()
     ));
     let _ = fs::remove_file(&output);
 
     let result = std::process::Command::new("sips")
-        .args(["-s", "format", "jpeg", "-s", "formatOptions", "92"])
+        .args([
+            "-s",
+            "format",
+            "png",
+            "-Z",
+            &MAX_TEXTURE_DIMENSION.to_string(),
+        ])
         .arg(path)
         .arg("--out")
         .arg(&output)
@@ -387,10 +500,13 @@ fn convert_with_sips(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::{
         ScanError, collect_media, collect_media_interruptible, is_image_file, is_video_file,
+        load_photo,
     };
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame, Rgba, RgbaImage};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn recognizes_common_photo_extensions() {
@@ -497,5 +613,44 @@ mod tests {
         assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 2);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn decodes_animated_gif_frames() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be sane")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "photo-roulette-anim-{}-{stamp}.gif",
+            std::process::id()
+        ));
+        {
+            let file = std::fs::File::create(&path).expect("create gif");
+            let mut encoder = GifEncoder::new(file);
+            let frame1 = Frame::from_parts(
+                RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_saturating_duration(Duration::from_millis(80)),
+            );
+            let frame2 = Frame::from_parts(
+                RgbaImage::from_pixel(8, 8, Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                Delay::from_saturating_duration(Duration::from_millis(120)),
+            );
+            encoder
+                .encode_frames([frame1, frame2])
+                .expect("encode animated gif");
+        }
+
+        let loaded = load_photo(&path).expect("load animated gif");
+        let frames = loaded.animation.expect("expected animation frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].delay, Duration::from_millis(80));
+        assert_eq!(frames[1].delay, Duration::from_millis(120));
+
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -54,14 +54,18 @@ Release builds use `packaging/ffmpeg/`: macOS builds an Apple Silicon (arm64) LG
 | Action | How |
 | --- | --- |
 | Import / change folder | Button in the top right, or drop a folder on the window |
-| Deal the next item | Big button, or press `Space` |
+| Deal the next item | Big button, or press `Space` (steps forward first after going back) |
 | Go back one item | `‹ BACK`, or press `Backspace` |
-| Pause / play video | Click the video, or press `P` |
+| Pause / play video | Click the video, or press `P` (replays if ended) |
 | Seek video | Drag the timeline, or use `←` / `→` |
 | Restart video | Circular arrow on the video, or press `R` |
 | Mute / unmute | `M`, or the volume slider |
 | Fullscreen | `F`, or the fullscreen button |
 | Open the folder picker | `Cmd+O` / `Ctrl+O` |
+| Reveal current file | `E`, or **Options → Reveal** |
+| Copy current photo | `C`, or **Options → Copy photo** |
+| Skip item for session | `X`, or **Options → Skip for session** |
+| Options & recent folders | **Options** button in the status bar |
 
 ## Build from source
 

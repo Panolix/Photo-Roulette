@@ -1,12 +1,14 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, pos2, vec2};
 
-use crate::loader::LoadedPhoto;
+use crate::loader::{AnimationFrame, LoadedPhoto};
 use crate::theme::{self, ACCENT, ACCENT_HOVER, TEXT};
-use crate::video;
+use crate::video::{self, TempAudio};
 use crate::widgets::format_duration;
 
 const REVEAL_SECONDS: f32 = 0.32;
@@ -27,10 +29,64 @@ pub(crate) struct LoadIntent {
     pub(crate) history_pos: Option<usize>,
 }
 
+pub(crate) struct AnimationState {
+    frames: Vec<AnimationFrame>,
+    index: usize,
+    next_frame_at: Instant,
+}
+
+impl AnimationState {
+    pub(crate) fn new(frames: Vec<AnimationFrame>) -> Self {
+        let first_delay = frames
+            .first()
+            .map_or(Duration::from_millis(100), |frame| frame.delay);
+        Self {
+            frames,
+            index: 0,
+            next_frame_at: Instant::now() + first_delay,
+        }
+    }
+
+    pub(crate) fn current_image(&self) -> Option<&egui::ColorImage> {
+        self.frames.get(self.index).map(|frame| &frame.image)
+    }
+
+    pub(crate) fn update(&mut self, texture: &mut egui::TextureHandle, ctx: &egui::Context) {
+        if self.frames.len() <= 1 {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            self.index = (self.index + 1) % self.frames.len();
+            let frame = &self.frames[self.index];
+            texture.set(frame.image.clone(), egui::TextureOptions::LINEAR);
+            self.next_frame_at = now + frame.delay;
+        }
+        let remaining = self.next_frame_at.saturating_duration_since(now);
+        ctx.request_repaint_after(remaining.max(Duration::from_millis(16)));
+    }
+}
+
 pub(crate) struct CurrentPhoto {
     pub(crate) texture: egui::TextureHandle,
     pub(crate) path: PathBuf,
     pub(crate) revealed_at: Instant,
+    pub(crate) animation: Option<AnimationState>,
+}
+
+impl CurrentPhoto {
+    pub(crate) fn update(&mut self, ctx: &egui::Context) {
+        if let Some(animation) = self.animation.as_mut() {
+            animation.update(&mut self.texture, ctx);
+        }
+    }
+
+    pub(crate) fn current_frame_image(&self) -> Option<egui::ColorImage> {
+        self.animation
+            .as_ref()
+            .and_then(AnimationState::current_image)
+            .cloned()
+    }
 }
 
 pub(crate) struct PendingLoad {
@@ -45,6 +101,7 @@ pub(crate) struct PendingVideo {
     pub(crate) path: PathBuf,
     pub(crate) started: Instant,
     pub(crate) rx: Option<Receiver<video::VideoMessage>>,
+    pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) info: Option<video::VideoInfo>,
     pub(crate) first_frame: Option<egui::ColorImage>,
     pub(crate) error: Option<String>,
@@ -58,12 +115,15 @@ impl PendingVideo {
         path: PathBuf,
         intent: LoadIntent,
         start_offset: f64,
+        cached_audio: Option<Arc<TempAudio>>,
+        cached_duration: Option<f64>,
     ) -> Result<Self, String> {
-        let load = video::start(path.clone(), start_offset)?;
+        let load = video::start(path.clone(), start_offset, cached_audio, cached_duration)?;
         Ok(Self {
             path,
             started: Instant::now(),
             rx: Some(load.rx),
+            cancel: load.cancel,
             info: None,
             first_frame: None,
             error: None,
@@ -76,16 +136,7 @@ impl PendingVideo {
 
 impl Drop for PendingVideo {
     fn drop(&mut self) {
-        if let Some(info) = &self.info {
-            video::cleanup_audio(&info.audio_path);
-        }
-        if let Some(rx) = &self.rx {
-            while let Ok(message) = rx.try_recv() {
-                if let video::VideoMessage::Ready(info) = message {
-                    video::cleanup_audio(&info.audio_path);
-                }
-            }
-        }
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -94,6 +145,7 @@ pub(crate) struct CurrentVideo {
     pub(crate) path: PathBuf,
     pub(crate) duration: Option<f64>,
     pub(crate) rx: Receiver<video::VideoMessage>,
+    pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) started_at: Instant,
     pub(crate) next_frame_due: Instant,
     pub(crate) base_offset: f64,
@@ -103,7 +155,7 @@ pub(crate) struct CurrentVideo {
     pub(crate) scrub_target: Option<f64>,
     pub(crate) error: Option<String>,
     pub(crate) audio: Option<video::AudioPlayer>,
-    pub(crate) audio_path: Option<PathBuf>,
+    pub(crate) audio_cache: Option<Arc<TempAudio>>,
 }
 
 impl CurrentVideo {
@@ -116,7 +168,30 @@ impl CurrentVideo {
         let frame_duration = Duration::from_secs_f64(1.0 / 30.0);
         let mut newest_frame = None;
 
-        while now >= self.next_frame_due {
+        // When audio is active, keep frame timing anchored to the audio clock so
+        // decoder hiccups don't drift or fast-forward past the soundtrack.
+        // Because `play_audio` seeks the decoder source before appending,
+        // `audio.position()` measures time elapsed since `base_offset`.
+        let target_due = if let Some(audio) = &self.audio {
+            let audio_elapsed = audio.position().as_secs_f64();
+            let wall_elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
+            let effective = if audio_elapsed > 0.01 {
+                audio_elapsed
+            } else {
+                wall_elapsed
+            };
+            self.started_at + Duration::from_secs_f64(effective)
+        } else {
+            now
+        };
+
+        // Clamp catch-up so a temporary stall drops stale frames cleanly without
+        // letting `next_frame_due` lag far behind wall clock.
+        if target_due > self.next_frame_due + Duration::from_millis(250) {
+            self.next_frame_due = target_due;
+        }
+
+        while target_due >= self.next_frame_due {
             match self.rx.try_recv() {
                 Ok(video::VideoMessage::Frame(image)) => {
                     newest_frame = Some(image);
@@ -150,6 +225,12 @@ impl CurrentVideo {
     }
 
     pub(crate) fn elapsed(&self) -> f64 {
+        if let Some(audio) = &self.audio {
+            let pos = audio.position().as_secs_f64();
+            if pos > 0.01 {
+                return self.base_offset + pos;
+            }
+        }
         self.base_offset
             + self
                 .paused_at
@@ -193,12 +274,7 @@ impl CurrentVideo {
     }
 
     pub(crate) fn begin_scrub(&mut self, target: f64) {
-        if self.paused_at.is_none() {
-            self.paused_at = Some(Instant::now());
-            if let Some(audio) = &self.audio {
-                audio.pause();
-            }
-        }
+        self.pause();
         self.scrubbing = true;
         self.scrub_target = Some(target);
     }
@@ -209,6 +285,11 @@ impl CurrentVideo {
         }
     }
 
+    pub(crate) fn cancel_scrub(&mut self) {
+        self.scrubbing = false;
+        self.scrub_target = None;
+    }
+
     pub(crate) fn set_volume(&self, volume: f32) {
         if let Some(audio) = &self.audio {
             audio.set_volume(volume);
@@ -217,106 +298,28 @@ impl CurrentVideo {
 
     pub(crate) fn stop_audio(&mut self) {
         self.audio = None;
-        video::cleanup_audio(&self.audio_path);
-        self.audio_path = None;
     }
 }
 
 impl Drop for CurrentVideo {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         self.stop_audio();
     }
 }
 
-pub(crate) fn draw_photo(
+/// Shared shadow, rounded image, and crisp hairline border for photo & video stages.
+fn draw_media_card(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     card: egui::Rect,
-    current: &CurrentPhoto,
-    show_filename: bool,
-    ctx: &egui::Context,
-) {
-    let elapsed = current.revealed_at.elapsed().as_secs_f32();
-    let progress = (elapsed / REVEAL_SECONDS).clamp(0.0, 1.0);
-    let eased = 1.0 - (1.0 - progress).powi(3);
-
-    let texture_size = current.texture.size();
-    if texture_size[0] == 0 || texture_size[1] == 0 {
-        return;
-    }
-    let aspect = texture_size[0] as f32 / texture_size[1] as f32;
-    let container = card.shrink2(vec2(30.0, 26.0));
-    let fitted = theme::fit_rect(container, aspect);
-    let scale = 0.985 + 0.015 * eased;
-    let rect = egui::Rect::from_center_size(fitted.center(), fitted.size() * scale);
-    let alpha = (eased * 255.0).round() as u8;
-
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 12],
-        blur: 34,
-        spread: 0,
-        color: Color32::from_black_alpha((eased * 130.0) as u8),
-    };
-    painter.add(shadow.as_shape(rect, CornerRadius::same(10)));
-
-    egui::Image::new(egui::load::SizedTexture::new(
-        current.texture.id(),
-        current.texture.size_vec2(),
-    ))
-    .corner_radius(10)
-    .tint(Color32::from_white_alpha(alpha))
-    .paint_at(ui, rect);
-
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0_f32, Color32::from_white_alpha((eased * 38.0) as u8)),
-        StrokeKind::Inside,
-    );
-
-    if show_filename && rect.height() > 90.0 && rect.width() > 170.0 {
-        let name = current
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("photo");
-        let max_chars = (rect.width() / 7.5).clamp(10.0, 48.0) as usize;
-        let name = theme::truncate_middle(name, max_chars);
-        let font = theme::body_font(11.5);
-        let galley = painter.layout_no_wrap(name, font, TEXT);
-        let chip = egui::Rect::from_min_size(
-            rect.left_bottom() + vec2(12.0, -galley.size().y - 22.0),
-            galley.size() + vec2(20.0, 10.0),
-        );
-        painter.rect(
-            chip,
-            CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(8, 8, 12, 205),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
-            StrokeKind::Inside,
-        );
-        painter.galley(chip.min + vec2(10.0, 5.0), galley, TEXT);
-    }
-
-    if progress < 1.0 {
-        ctx.request_repaint();
-    }
-}
-
-pub(crate) fn draw_video(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    card: egui::Rect,
-    video: &CurrentVideo,
-    show_filename: bool,
-    buffering: bool,
-    restart_icon: &egui::TextureHandle,
-) -> Option<VideoAction> {
-    let elapsed = video.started_at.elapsed().as_secs_f32();
-    let reveal = (elapsed / REVEAL_SECONDS).clamp(0.0, 1.0);
+    texture: &egui::TextureHandle,
+    elapsed_since_reveal: f32,
+) -> Option<(egui::Rect, f32)> {
+    let reveal = (elapsed_since_reveal / REVEAL_SECONDS).clamp(0.0, 1.0);
     let eased = 1.0 - (1.0 - reveal).powi(3);
 
-    let texture_size = video.texture.size();
+    let texture_size = texture.size();
     if texture_size[0] == 0 || texture_size[1] == 0 {
         return None;
     }
@@ -336,8 +339,8 @@ pub(crate) fn draw_video(
     painter.add(shadow.as_shape(rect, CornerRadius::same(10)));
 
     egui::Image::new(egui::load::SizedTexture::new(
-        video.texture.id(),
-        video.texture.size_vec2(),
+        texture.id(),
+        texture.size_vec2(),
     ))
     .corner_radius(10)
     .tint(Color32::from_white_alpha(alpha))
@@ -349,6 +352,84 @@ pub(crate) fn draw_video(
         Stroke::new(1.0_f32, Color32::from_white_alpha((eased * 38.0) as u8)),
         StrokeKind::Inside,
     );
+
+    Some((rect, reveal))
+}
+
+fn draw_filename_chip(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    path: &std::path::Path,
+    fallback: &str,
+    bottom_inset: f32,
+) {
+    if rect.height() <= 90.0 || rect.width() <= 170.0 {
+        return;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(fallback);
+    let max_chars = (rect.width() / 7.5).clamp(10.0, 48.0) as usize;
+    let name = theme::truncate_middle(name, max_chars);
+    let galley = painter.layout_no_wrap(name, theme::body_font(11.5), TEXT);
+    let chip = egui::Rect::from_min_size(
+        rect.left_bottom() + vec2(12.0, -galley.size().y - bottom_inset),
+        galley.size() + vec2(20.0, 10.0),
+    );
+    painter.rect(
+        chip,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(8, 8, 12, 205),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
+        StrokeKind::Inside,
+    );
+    painter.galley(chip.min + vec2(10.0, 5.0), galley, TEXT);
+}
+
+pub(crate) fn draw_photo(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    card: egui::Rect,
+    current: &CurrentPhoto,
+    show_filename: bool,
+    ctx: &egui::Context,
+) {
+    let Some((rect, reveal)) = draw_media_card(
+        ui,
+        painter,
+        card,
+        &current.texture,
+        current.revealed_at.elapsed().as_secs_f32(),
+    ) else {
+        return;
+    };
+
+    if show_filename {
+        draw_filename_chip(painter, rect, &current.path, "photo", 22.0);
+    }
+
+    if reveal < 1.0 {
+        ctx.request_repaint();
+    }
+}
+
+pub(crate) fn draw_video(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    card: egui::Rect,
+    video: &CurrentVideo,
+    show_filename: bool,
+    buffering: bool,
+    restart_icon: &egui::TextureHandle,
+) -> Option<VideoAction> {
+    let (rect, reveal) = draw_media_card(
+        ui,
+        painter,
+        card,
+        &video.texture,
+        video.started_at.elapsed().as_secs_f32(),
+    )?;
 
     let duration = video.duration.filter(|duration| *duration > 0.0);
     let progress = if video.ended {
@@ -531,28 +612,8 @@ pub(crate) fn draw_video(
         }
     }
 
-    if show_filename && rect.height() > 90.0 && rect.width() > 170.0 {
-        let name = video
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("video");
-        let max_chars = (rect.width() / 7.5).clamp(10.0, 48.0) as usize;
-        let name = theme::truncate_middle(name, max_chars);
-        let font = theme::body_font(11.5);
-        let galley = painter.layout_no_wrap(name, font, TEXT);
-        let chip = egui::Rect::from_min_size(
-            rect.left_bottom() + vec2(12.0, -galley.size().y - 36.0),
-            galley.size() + vec2(20.0, 10.0),
-        );
-        painter.rect(
-            chip,
-            CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(8, 8, 12, 205),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
-            StrokeKind::Inside,
-        );
-        painter.galley(chip.min + vec2(10.0, 5.0), galley, TEXT);
+    if show_filename {
+        draw_filename_chip(painter, rect, &video.path, "video", 36.0);
     }
 
     // Restart button. No outer ring: the circular arrow is the whole icon.

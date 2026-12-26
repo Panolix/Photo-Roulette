@@ -140,6 +140,28 @@ pub(crate) fn text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     .inner
 }
 
+pub(crate) fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 32)
+    } else {
+        CARD_BACK
+    };
+    let stroke_color = if selected { ACCENT } else { BORDER };
+    let text_color = if selected { TEXT } else { MUTED };
+
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(theme::bold_font(10.0))
+                .color(text_color)
+                .extra_letter_spacing(0.8),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke_color))
+        .corner_radius(CornerRadius::same(7)),
+    )
+}
+
 pub(crate) fn format_duration(seconds: f64) -> String {
     let seconds = seconds.max(0.0).round() as u64;
     let hours = seconds / 3600;
@@ -171,11 +193,44 @@ pub(crate) fn draw_empty(
             ACCENT,
         )
     } else if complete {
-        let total = round.map_or(count, |round| round.total);
+        let Some(round) = round else {
+            return;
+        };
+        let mut stats = vec![format!(
+            "{} {}",
+            round.photos_dealt,
+            if round.photos_dealt == 1 {
+                "photo"
+            } else {
+                "photos"
+            }
+        )];
+        if round.videos_dealt > 0 {
+            stats.push(format!(
+                "{} {}",
+                round.videos_dealt,
+                if round.videos_dealt == 1 {
+                    "video"
+                } else {
+                    "videos"
+                }
+            ));
+        }
+        if round.skipped_in_session > 0 {
+            stats.push(format!("{} skipped", round.skipped_in_session));
+        }
+        let duration_note = if round.elapsed_secs >= 1.0 {
+            format!(" · {}", format_duration(round.elapsed_secs))
+        } else {
+            String::new()
+        };
         (
             "THAT'S THE WHOLE ROLL".to_owned(),
-            format!("All {total} items have been dealt.\nStart a new round for a fresh shuffle."),
-            format!("ROUND {} COMPLETE", round.map_or(1, |round| round.number)),
+            format!(
+                "{}{duration_note}\nStart a new round for a fresh shuffle.",
+                stats.join(" · ")
+            ),
+            format!("ROUND {} COMPLETE", round.number),
             GOOD,
         )
     } else {

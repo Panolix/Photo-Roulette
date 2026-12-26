@@ -1,4 +1,4 @@
-//! A small back-stack of items already shown in this session.
+//! A small back/forward stack of items already shown in this session.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +35,13 @@ impl History {
             .map(|path| (previous, path))
     }
 
+    /// Step forward through previously visited items before dealing a new card.
+    pub fn next(&self) -> Option<(usize, PathBuf)> {
+        let pos = self.pos?;
+        let next = pos.checked_add(1)?;
+        self.paths.get(next).cloned().map(|path| (next, path))
+    }
+
     pub fn set_pos(&mut self, pos: usize) -> bool {
         if pos < self.paths.len() {
             self.pos = Some(pos);
@@ -45,18 +52,21 @@ impl History {
     }
 
     pub fn remove(&mut self, path: &Path) {
-        let Some(index) = self.paths.iter().position(|candidate| candidate == path) else {
-            return;
-        };
-        self.paths.remove(index);
-
-        self.pos = match self.pos {
-            None => None,
-            Some(_) if self.paths.is_empty() => None,
-            Some(pos) if pos > index => Some(pos - 1),
-            Some(pos) if pos == index => Some(index.min(self.paths.len() - 1)),
-            other => other,
-        };
+        let mut index = 0;
+        while index < self.paths.len() {
+            if self.paths[index] == path {
+                self.paths.remove(index);
+                self.pos = match self.pos {
+                    None => None,
+                    Some(_) if self.paths.is_empty() => None,
+                    Some(pos) if pos > index => Some(pos - 1),
+                    Some(pos) if pos == index => Some(index.min(self.paths.len() - 1)),
+                    other => other,
+                };
+            } else {
+                index += 1;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -75,21 +85,28 @@ mod tests {
     }
 
     #[test]
-    fn back_walks_recorded_items() {
+    fn back_and_next_walk_recorded_items() {
         let mut history = History::default();
         history.record(path("a"));
         history.record(path("b"));
         history.record(path("c"));
 
         assert!(history.can_go_back());
+        assert!(history.next().is_none());
+
         let (pos, previous) = history.previous().expect("previous item");
         assert_eq!(previous, path("b"));
         assert!(history.set_pos(pos));
+
+        let (next_pos, next) = history.next().expect("forward item");
+        assert_eq!(next, path("c"));
+        assert_eq!(next_pos, 2);
 
         let (pos, previous) = history.previous().expect("previous item");
         assert_eq!(previous, path("a"));
         assert!(history.set_pos(pos));
         assert!(!history.can_go_back());
+        assert_eq!(history.next().map(|(_, p)| p), Some(path("b")));
     }
 
     #[test]
@@ -105,19 +122,31 @@ mod tests {
         assert_eq!(history.len(), 3);
         let (_, previous) = history.previous().expect("previous");
         assert_eq!(previous, path("b"));
+        assert!(history.next().is_none());
     }
 
     #[test]
-    fn removing_the_current_item_keeps_a_sane_position() {
+    fn removing_all_occurrences_keeps_a_sane_position() {
         let mut history = History::default();
         history.record(path("a"));
         history.record(path("b"));
         history.record(path("c"));
+        history.record(path("b"));
 
         history.remove(&path("b"));
         assert_eq!(history.len(), 2);
         let (_, previous) = history.previous().expect("previous after removal");
         assert_eq!(previous, path("a"));
+    }
+
+    #[test]
+    fn removing_only_item_clears_position() {
+        let mut history = History::default();
+        history.record(path("a"));
+        history.remove(&path("a"));
+        assert_eq!(history.len(), 0);
+        assert!(!history.can_go_back());
+        assert!(history.next().is_none());
     }
 
     #[test]
@@ -127,5 +156,6 @@ mod tests {
         history.clear();
         assert!(!history.can_go_back());
         assert!(history.previous().is_none());
+        assert!(history.next().is_none());
     }
 }

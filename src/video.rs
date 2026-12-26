@@ -1,18 +1,20 @@
 //! Video preparation and frame streaming.
 //!
-//! Frames are decoded by the system `ffmpeg` binary and streamed as RGBA
-//! images into egui. Audio is extracted to a temporary WAV and played with
-//! `rodio`, giving clean pause/resume/seek behavior on macOS, Windows and Linux.
-//!
-//! This supports the formats ffmpeg can decode (MOV, MP4, WMV, AVI, MKV, WebM, …).
+//! Frames are decoded by the bundled or system `ffmpeg` binary and streamed as
+//! RGBA images into egui. Audio is extracted once per video to a temporary
+//! AAC/M4A (or WAV fallback) and played with `rodio`, giving clean
+//! pause/resume/seek behavior on macOS, Windows and Linux without re-encoding
+//! audio on every seek.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use eframe::egui::ColorImage;
 use image::ImageReader;
@@ -21,14 +23,27 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 const FPS: u32 = 30;
 const MAX_DIMENSION: u32 = 1920;
 const FRAME_CHANNEL_CAPACITY: usize = 6;
+const MAX_STDERR_BYTES: usize = 4096;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CUSTOM_FFMPEG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Shared temporary audio file that deletes itself once the last holder drops.
+#[derive(Debug)]
+pub struct TempAudio {
+    pub path: PathBuf,
+}
+
+impl Drop for TempAudio {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoInfo {
     pub duration: Option<f64>,
-    pub audio_path: Option<PathBuf>,
+    pub audio: Option<Arc<TempAudio>>,
 }
 
 pub enum VideoMessage {
@@ -40,6 +55,7 @@ pub enum VideoMessage {
 
 pub struct VideoLoad {
     pub rx: Receiver<VideoMessage>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 pub struct AudioPlayer {
@@ -58,7 +74,11 @@ impl AudioPlayer {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.player.set_volume(volume.clamp(0.0, 1.0));
+        self.player.set_volume(perceptual_volume(volume));
+    }
+
+    pub fn position(&self) -> Duration {
+        self.player.get_pos()
     }
 }
 
@@ -68,21 +88,53 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Square curve feels far more natural than linear gain on a UI volume slider.
+pub fn perceptual_volume(volume: f32) -> f32 {
+    let clamped = volume.clamp(0.0, 1.0);
+    clamped * clamped
+}
+
 /// Start a background job that prepares a video and streams decoded frames.
-pub fn start(path: PathBuf, start_offset: f64) -> Result<VideoLoad, String> {
+///
+/// Passing `cached_audio` and `cached_duration` skips re-transcoding audio and
+/// re-probing duration during seek and replay.
+pub fn start(
+    path: PathBuf,
+    start_offset: f64,
+    cached_audio: Option<Arc<TempAudio>>,
+    cached_duration: Option<f64>,
+) -> Result<VideoLoad, String> {
     let (tx, rx) = sync_channel(FRAME_CHANNEL_CAPACITY);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
     thread::Builder::new()
         .name("video-decode".to_owned())
-        .spawn(move || run(path, start_offset, tx))
+        .spawn(move || {
+            run(
+                path,
+                start_offset,
+                cached_audio,
+                cached_duration,
+                thread_cancel,
+                tx,
+            )
+        })
         .map_err(|error| format!("could not start video decoder: {error}"))?;
-    Ok(VideoLoad { rx })
+    Ok(VideoLoad { rx, cancel })
 }
 
 pub fn is_available() -> bool {
     find_ffmpeg().is_some()
 }
 
-fn run(path: PathBuf, start_offset: f64, tx: SyncSender<VideoMessage>) {
+fn run(
+    path: PathBuf,
+    start_offset: f64,
+    cached_audio: Option<Arc<TempAudio>>,
+    cached_duration: Option<f64>,
+    cancel: Arc<AtomicBool>,
+    tx: SyncSender<VideoMessage>,
+) {
     let Some(ffmpeg) = ffmpeg() else {
         let _ = tx.send(VideoMessage::Error(format!(
             "Video playback needs ffmpeg. {}",
@@ -91,55 +143,87 @@ fn run(path: PathBuf, start_offset: f64, tx: SyncSender<VideoMessage>) {
         return;
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
     let (width, height, poster) = match extract_poster(&ffmpeg, &path, start_offset) {
         Ok(value) => value,
         Err(error) => {
-            let _ = tx.send(VideoMessage::Error(error));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(VideoMessage::Error(error));
+            }
             return;
         }
     };
 
-    let audio_path = extract_audio(&ffmpeg, &path, start_offset);
-    let duration = probe_duration(&path);
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
 
-    let info = VideoInfo {
-        duration,
-        audio_path: audio_path.clone(),
-    };
+    // Extract the full audio track once so every seek/replay reuses it.
+    let audio = cached_audio.or_else(|| {
+        extract_audio(&ffmpeg, &path).map(|audio_path| Arc::new(TempAudio { path: audio_path }))
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let duration = cached_duration.or_else(|| probe_duration(&path));
+
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let info = VideoInfo { duration, audio };
 
     let mut frame_child = match spawn_frame_decoder(&ffmpeg, &path, start_offset, width, height) {
         Ok(child) => child,
         Err(error) => {
-            cleanup_audio(&audio_path);
             let _ = tx.send(VideoMessage::Error(error));
             return;
         }
     };
 
-    if tx.send(VideoMessage::Ready(info)).is_err() {
+    if tx.send(VideoMessage::Ready(info)).is_err() || tx.send(VideoMessage::Frame(poster)).is_err()
+    {
         stop_child(&mut frame_child);
-        cleanup_audio(&audio_path);
-        return;
-    }
-    if tx.send(VideoMessage::Frame(poster)).is_err() {
-        stop_child(&mut frame_child);
-        cleanup_audio(&audio_path);
         return;
     }
 
     let Some(mut stdout) = frame_child.stdout.take() else {
         stop_child(&mut frame_child);
-        cleanup_audio(&audio_path);
         let _ = tx.send(VideoMessage::Error(
             "Could not read frames from ffmpeg.".to_owned(),
         ));
         return;
     };
 
+    // Drain stderr on a helper thread so ffmpeg can never block on a full pipe.
+    let stderr_handle = frame_child.stderr.take().map(|mut stderr| {
+        thread::Builder::new()
+            .name("video-stderr".to_owned())
+            .spawn(move || {
+                let mut collected = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stderr.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    let room = MAX_STDERR_BYTES.saturating_sub(collected.len());
+                    if room > 0 {
+                        collected.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                }
+                String::from_utf8_lossy(&collected).trim().to_owned()
+            })
+            .ok()
+    });
+
     let frame_size = width.saturating_mul(height).saturating_mul(4);
     if frame_size == 0 {
         stop_child(&mut frame_child);
-        cleanup_audio(&audio_path);
         let _ = tx.send(VideoMessage::Error("Video has no video frames.".to_owned()));
         return;
     }
@@ -147,8 +231,13 @@ fn run(path: PathBuf, start_offset: f64, tx: SyncSender<VideoMessage>) {
     let mut buffer = vec![0u8; frame_size];
     let mut first_raw_frame = true;
     let mut failed = None;
+    let mut cancelled = false;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         match read_frame(&mut stdout, &mut buffer) {
             Ok(true) => {
                 // The poster is already frame zero; skip the duplicate raw frame.
@@ -159,9 +248,8 @@ fn run(path: PathBuf, start_offset: f64, tx: SyncSender<VideoMessage>) {
 
                 let image = ColorImage::from_rgba_unmultiplied([width, height], &buffer);
                 if tx.send(VideoMessage::Frame(image)).is_err() {
-                    cleanup_audio(&audio_path);
-                    stop_child(&mut frame_child);
-                    return;
+                    cancelled = true;
+                    break;
                 }
             }
             Ok(false) => break,
@@ -172,9 +260,37 @@ fn run(path: PathBuf, start_offset: f64, tx: SyncSender<VideoMessage>) {
         }
     }
 
-    let _ = frame_child.wait();
+    if cancelled {
+        stop_child(&mut frame_child);
+        if let Some(Some(handle)) = stderr_handle {
+            let _ = handle.join();
+        }
+        return;
+    }
+
+    let status = frame_child.wait().ok();
+    let stderr_text = stderr_handle
+        .flatten()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
     if let Some(error) = failed {
-        let _ = tx.send(VideoMessage::Error(error));
+        let detail = if stderr_text.is_empty() {
+            error
+        } else {
+            format!(
+                "{error} ({})",
+                stderr_text.lines().next().unwrap_or(&stderr_text)
+            )
+        };
+        let _ = tx.send(VideoMessage::Error(detail));
+    } else if status.is_some_and(|status| !status.success()) {
+        let detail = stderr_text
+            .lines()
+            .next()
+            .unwrap_or("ffmpeg exited unexpectedly")
+            .to_owned();
+        let _ = tx.send(VideoMessage::Error(detail));
     } else {
         let _ = tx.send(VideoMessage::End);
     }
@@ -207,7 +323,7 @@ fn spawn_frame_decoder(
         .arg("rgba")
         .arg("-")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("ffmpeg could not start: {error}"))
 }
@@ -259,14 +375,13 @@ fn extract_poster(
     Ok((width, height, image))
 }
 
-fn extract_audio(ffmpeg: &Path, path: &Path, start_offset: f64) -> Option<PathBuf> {
+fn extract_audio(ffmpeg: &Path, path: &Path) -> Option<PathBuf> {
     // Prefer a small AAC/M4A track. It keeps hours-long videos from creating
     // gigantic temporary WAV files. Fall back to WAV if this ffmpeg build has
     // no AAC encoder.
     extract_audio_as(
         ffmpeg,
         path,
-        start_offset,
         "m4a",
         &[
             "-c:a",
@@ -280,33 +395,19 @@ fn extract_audio(ffmpeg: &Path, path: &Path, start_offset: f64) -> Option<PathBu
         ],
         256,
     )
-    .or_else(|| {
-        extract_audio_as(
-            ffmpeg,
-            path,
-            start_offset,
-            "wav",
-            &["-c:a", "pcm_s16le"],
-            44,
-        )
-    })
+    .or_else(|| extract_audio_as(ffmpeg, path, "wav", &["-c:a", "pcm_s16le"], 44))
 }
 
 fn extract_audio_as(
     ffmpeg: &Path,
     path: &Path,
-    start_offset: f64,
     extension: &str,
     codec_args: &[&str],
     minimum_size: u64,
 ) -> Option<PathBuf> {
     let output = temp_file(extension);
-    let mut command = ffmpeg_command(ffmpeg);
-    command.args(["-v", "error", "-nostdin"]);
-    if start_offset > 0.0 {
-        command.arg("-ss").arg(format!("{start_offset:.3}"));
-    }
-    let result = command
+    let result = ffmpeg_command(ffmpeg)
+        .args(["-v", "error", "-nostdin"])
         .arg("-i")
         .arg(path)
         .args(["-map", "0:a:0?", "-vn", "-ac", "2", "-ar", "44100"])
@@ -355,7 +456,7 @@ fn probe_duration(path: &Path) -> Option<f64> {
         .filter(|duration| *duration > 0.0)
 }
 
-fn read_frame(stdout: &mut impl std::io::Read, buffer: &mut [u8]) -> Result<bool, String> {
+fn read_frame(stdout: &mut impl Read, buffer: &mut [u8]) -> Result<bool, String> {
     use std::io::ErrorKind;
 
     let mut filled = 0;
@@ -371,7 +472,7 @@ fn read_frame(stdout: &mut impl std::io::Read, buffer: &mut [u8]) -> Result<bool
     Ok(true)
 }
 
-pub fn play_audio(path: &Path, volume: f32) -> Option<AudioPlayer> {
+pub fn play_audio(path: &Path, start_offset: f64, volume: f32) -> Option<AudioPlayer> {
     let mut stream = match DeviceSinkBuilder::open_default_sink() {
         Ok(stream) => stream,
         Err(error) => {
@@ -389,7 +490,7 @@ pub fn play_audio(path: &Path, volume: f32) -> Option<AudioPlayer> {
             return None;
         }
     };
-    let source = match Decoder::try_from(file) {
+    let mut source = match Decoder::try_from(file) {
         Ok(source) => source,
         Err(error) => {
             eprintln!("Photo Roulette: could not decode audio: {error}");
@@ -397,19 +498,21 @@ pub fn play_audio(path: &Path, volume: f32) -> Option<AudioPlayer> {
         }
     };
 
+    if start_offset > 0.05 {
+        use rodio::Source;
+        if let Err(error) = source.try_seek(Duration::from_secs_f64(start_offset)) {
+            eprintln!("Photo Roulette: could not seek audio to {start_offset:.2}s: {error}");
+            return None;
+        }
+    }
+
     player.append(source);
-    player.set_volume(volume.clamp(0.0, 1.0));
+    player.set_volume(perceptual_volume(volume));
     player.play();
     Some(AudioPlayer {
         _stream: stream,
         player,
     })
-}
-
-pub fn cleanup_audio(path: &Option<PathBuf>) {
-    if let Some(path) = path {
-        let _ = fs::remove_file(path);
-    }
 }
 
 fn stop_child(child: &mut Child) {
@@ -492,22 +595,8 @@ pub(crate) fn ffmpeg_command(binary: &Path) -> Command {
         }
     }
 
-    hide_console(&mut command);
+    crate::platform::hide_console(&mut command);
     command
-}
-
-/// Keep console-subsystem helpers such as ffmpeg from opening a terminal
-/// window next to the GUI app on Windows.
-fn hide_console(command: &mut Command) {
-    #[cfg(not(windows))]
-    let _ = command;
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
 }
 
 fn ffprobe() -> Option<PathBuf> {
@@ -599,7 +688,7 @@ fn find_binary(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VideoInfo, VideoMessage, cleanup_audio, ffmpeg, start};
+    use super::{VideoInfo, VideoMessage, ffmpeg, perceptual_volume, start};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
@@ -618,7 +707,16 @@ mod tests {
     }
 
     #[test]
-    fn decodes_frames_and_prepares_audio() {
+    fn perceptual_volume_is_monotonic_and_clamped() {
+        assert_eq!(perceptual_volume(-1.0), 0.0);
+        assert_eq!(perceptual_volume(0.0), 0.0);
+        assert!((perceptual_volume(0.5) - 0.25).abs() < f32::EPSILON);
+        assert_eq!(perceptual_volume(1.0), 1.0);
+        assert_eq!(perceptual_volume(2.0), 1.0);
+    }
+
+    #[test]
+    fn decodes_frames_and_prepares_cached_audio() {
         let Some(ffmpeg) = ffmpeg() else {
             eprintln!("skipping video pipeline test: ffmpeg is not installed");
             return;
@@ -657,7 +755,7 @@ mod tests {
             .expect("run ffmpeg fixture");
         assert!(status.success(), "ffmpeg could not create the test video");
 
-        let load = start(video, 0.0).expect("start video decode");
+        let load = start(video.clone(), 0.0, None, None).expect("start video decode");
         let mut info: Option<VideoInfo> = None;
         let mut poster_size = None;
         let mut saw_frame = false;
@@ -692,7 +790,8 @@ mod tests {
             "expected a duration near 1.2 seconds"
         );
 
-        let audio_path = info.audio_path.expect("expected an extracted audio track");
+        let audio = info.audio.expect("expected an extracted audio track");
+        let audio_path = audio.path.clone();
         assert!(audio_path.is_file(), "audio file should exist");
         assert!(
             audio_path
@@ -700,7 +799,46 @@ mod tests {
                 .is_ok_and(|metadata| metadata.len() > 1024),
             "audio file should not be empty"
         );
-        cleanup_audio(&Some(audio_path));
+
+        // Verify `rodio`'s decoder can seek directly inside the extracted audio
+        // before appending to the output player (zero race, zero re-encoding).
+        {
+            use rodio::{Decoder, Source};
+            let file = fs::File::open(&audio_path).expect("open extracted audio");
+            let mut decoder = Decoder::try_from(file).expect("decode extracted audio");
+            decoder
+                .try_seek(Duration::from_secs_f64(0.5))
+                .expect("seek extracted audio");
+        }
+
+        // Seeking reuses the exact same cached audio file without re-extracting.
+        let seek_load =
+            start(video, 0.5, Some(audio.clone()), info.duration).expect("start seek decode");
+        let mut seek_info = None;
+        while Instant::now() < deadline {
+            match seek_load.rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(VideoMessage::Ready(ready)) => {
+                    seek_info = Some(ready);
+                    break;
+                }
+                Ok(VideoMessage::Error(error)) => panic!("seek pipeline error: {error}"),
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        let seek_audio = seek_info
+            .and_then(|i| i.audio)
+            .expect("expected cached audio on seek");
+        assert_eq!(seek_audio.path, audio_path);
+
+        drop(seek_audio);
+        drop(audio);
+        drop(load);
+        drop(seek_load);
+        assert!(
+            !audio_path.exists(),
+            "temp audio should be deleted when last holder drops"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

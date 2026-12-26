@@ -76,7 +76,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Panagiotis Smponias <info@cityframe-photography.com>
 Homepage: https://github.com/Panolix/Photo-Roulette
-Depends: libc6, libgcc-s1, libgl1, libx11-6, libxkbcommon0, libwayland-client0, libegl1, libasound2
+Depends: libc6, libgcc-s1, libgl1, libx11-6, libxkbcommon0, libwayland-client0, libegl1, libasound2t64 | libasound2
 Description: Local-first desktop photo and video roulette
  Import a folder of photos and videos, then deal one random item at a time.
  Every item is shown once per round. Release packages bundle FFmpeg for video
