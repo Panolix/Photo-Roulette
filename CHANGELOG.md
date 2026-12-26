@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 - 2026-12-26
+
+- Fixed stuck video scrub state when a seek fails, kept historical photo load failures from skewing the round counter, paused video audio while scanning a new folder, and guarded keyboard shortcuts while dialogs are open.
+- Cached extracted video audio and duration per video so seeking, replaying, and looping reuse the same track via `rodio::Decoder::try_seek` without re-transcoding; added FFmpeg stderr/exit-status reporting, cancellation flags, perceptual volume scaling, and audio-clock frame sync.
+- Added animated GIF and WebP playback (memory/frame-bounded), lossless downscaled HEIC/AVIF conversion via `sips` on macOS, and scaled FFmpeg photo decoding on Windows/Linux.
+- Added **Options** dialog with media filter (`ALL` / `PHOTOS` / `VIDEOS`), auto-deal timer (`OFF` / `5S` / `10S` / `15S`), suspense toggle, video loop toggle, resume unfinished round (`session.json`), recent folders, and quick actions (`E` reveal, `C` copy photo, `X` skip for session).
+- `Space` / **Deal** now steps forward through visited items after using `‹ BACK` / `Backspace` before drawing a new item, and the completion screen now shows an end-of-round recap.
+- Implemented cross-platform window geometry persistence (`window_size`, `window_pos`, `window_maximized`) with atomic `settings.json` writes.
+- Split CLI parsing, dialogs, and OS helpers into `cli.rs`, `dialogs.rs`, and `platform.rs`; deduplicated card rendering in `player.rs`; removed unused `SpaceGrotesk-Variable.ttf`; updated Linux `.deb` ALSA dependency to `libasound2t64 | libasound2`.
+
 ## 1.1.0 - 2026-12-23
 
 - Fixed macOS DMG volume icon by creating the image as HFS+, applying `.VolumeIcon.icns` in a separate `-nobrowse` pass after Finder layout, and verifying `.VolumeIcon.icns`, `icnC`, and the `C` custom-icon flag on the final DMG.
