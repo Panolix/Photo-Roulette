@@ -168,6 +168,8 @@ jobs:
       - name: Fetch LGPL ffmpeg (Windows)
         if: matrix.name == 'Windows'
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./packaging/ffmpeg/fetch-windows.ps1
 
       - name: Smoke test bundled ffmpeg (Windows)
@@ -196,6 +198,8 @@ jobs:
 
       - name: Fetch LGPL ffmpeg (Linux)
         if: matrix.name == 'Linux'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./packaging/ffmpeg/fetch-linux.sh
 
       - name: Build Linux packages
