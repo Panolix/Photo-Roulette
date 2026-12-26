@@ -1224,7 +1224,7 @@ impl PhotoRoulette {
                 .raw
                 .dropped_files
                 .iter()
-                .filter_map(|file| file.path.clone())
+                .map(|file| file.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -1411,8 +1411,8 @@ impl PhotoRoulette {
         ctx.request_repaint();
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top-bar")
+    fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Panel::top("top-bar")
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin {
@@ -1421,7 +1421,7 @@ impl PhotoRoulette {
                 top: 18,
                 bottom: 10,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1472,8 +1472,8 @@ impl PhotoRoulette {
             });
     }
 
-    fn bottom_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("bottom-bar")
+    fn bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Panel::bottom("bottom-bar")
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin {
@@ -1482,7 +1482,7 @@ impl PhotoRoulette {
                 top: 10,
                 bottom: 18,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.draw_status_row(ui, ctx);
                 ui.add_space(10.0);
 
@@ -1692,7 +1692,7 @@ impl PhotoRoulette {
         }
     }
 
-    fn stage(&mut self, ctx: &egui::Context) {
+    fn stage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin {
                 left: 30,
@@ -1700,7 +1700,7 @@ impl PhotoRoulette {
                 top: 10,
                 bottom: 10,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let (card, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
                 if card.height() < 120.0 {
                     return;
@@ -1874,24 +1874,25 @@ impl PhotoRoulette {
 }
 
 impl eframe::App for PhotoRoulette {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_scan(ctx);
-        self.poll_image_load(ctx);
-        self.poll_video_load(ctx);
-        self.update_current_media(ctx);
-        self.update_auto_deal(ctx);
-        self.track_window_geometry(ctx);
-        self.handle_input(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_scan(&ctx);
+        self.poll_image_load(&ctx);
+        self.poll_video_load(&ctx);
+        self.update_current_media(&ctx);
+        self.update_auto_deal(&ctx);
+        self.track_window_geometry(&ctx);
+        self.handle_input(&ctx);
 
-        self.top_bar(ctx);
-        self.bottom_bar(ctx);
-        self.stage(ctx);
-        dialogs::draw_drop_overlay(ctx);
-        self.render_dialogs(ctx);
-        self.smoke_test_tick(ctx);
+        self.top_bar(ui, &ctx);
+        self.bottom_bar(ui, &ctx);
+        self.stage(ui, &ctx);
+        dialogs::draw_drop_overlay(&ctx);
+        self.render_dialogs(&ctx);
+        self.smoke_test_tick(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         if self.smoke_test.is_none() {
             if self.geometry_dirty {
                 self.settings.save();

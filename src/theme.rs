@@ -77,7 +77,7 @@ pub fn install(ctx: &egui::Context) {
 
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
 
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
@@ -140,7 +140,7 @@ pub fn install(ctx: &egui::Context) {
     ]
     .into();
 
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 /// Fit a rectangle with the given width/height ratio inside `container`.

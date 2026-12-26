@@ -1,11 +1,5 @@
 [advisories]
 version = 2
-ignore = [
-    # Linux accessibility stack (quick-xml 0.30 via zbus_xml / accesskit).
-    # Local AT-SPI XML only; not reachable from media files.
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-]
 
 [licenses]
 version = 2

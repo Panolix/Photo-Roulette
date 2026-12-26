@@ -766,7 +766,7 @@ mod tests {
                 Ok(VideoMessage::Ready(ready)) => info = Some(ready),
                 Ok(VideoMessage::Frame(frame)) => {
                     if poster_size.is_none() {
-                        poster_size = Some(frame.size);
+                        poster_size = Some(frame.resolution());
                     }
                     saw_frame = true;
                     break;

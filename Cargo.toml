@@ -12,7 +12,7 @@ keywords = ["photo", "video", "egui", "roulette", "party"]
 categories = ["graphics", "multimedia", "gui"]
 
 [dependencies]
-eframe = { version = "0.31", features = ["persistence"] }
+eframe = { version = "0.38", features = ["persistence"] }
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "exr",
@@ -26,8 +26,8 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
     "webp",
 ] }
-rand = "0.9"
-rfd = "0.15"
+rand = "0.10"
+rfd = "0.18"
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "mp4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -319,7 +319,7 @@ fn draw_media_card(
     let reveal = (elapsed_since_reveal / REVEAL_SECONDS).clamp(0.0, 1.0);
     let eased = 1.0 - (1.0 - reveal).powi(3);
 
-    let texture_size = texture.size();
+    let texture_size = texture.resolution();
     if texture_size[0] == 0 || texture_size[1] == 0 {
         return None;
     }
@@ -340,7 +340,7 @@ fn draw_media_card(
 
     egui::Image::new(egui::load::SizedTexture::new(
         texture.id(),
-        texture.size_vec2(),
+        texture.resolution_vec2(),
     ))
     .corner_radius(10)
     .tint(Color32::from_white_alpha(alpha))
@@ -511,7 +511,7 @@ pub(crate) fn draw_video(
         })
     };
 
-    let video_response = ui.interact(rect, ui.id().with("video-toggle"), Sense::click());
+    let video_response = ui.interact(rect, ui.scope_id().with("video-toggle"), Sense::click());
     if timeline_hovered || video.scrubbing || video_response.hovered() || restart_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

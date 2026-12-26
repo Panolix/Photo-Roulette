@@ -104,8 +104,8 @@ pub(crate) fn draw_drop_overlay(ctx: &egui::Context) {
         return;
     }
 
-    let screen = ctx.screen_rect();
-    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop-overlay")));
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("drop-overlay")));
     painter.rect_filled(
         screen,
         CornerRadius::ZERO,
