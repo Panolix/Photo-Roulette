@@ -47,6 +47,7 @@ pub struct AnimationFrame {
 pub struct LoadedPhoto {
     pub image: ColorImage,
     pub animation: Option<Vec<AnimationFrame>>,
+    pub ambient_color: Option<eframe::egui::Color32>,
 }
 
 #[derive(Debug)]
@@ -240,9 +241,11 @@ fn try_load_animation(path: &Path) -> Option<LoadedPhoto> {
     }
 
     let first = frames[0].image.clone();
+    let ambient_color = sample_ambient_color(&first);
     Some(LoadedPhoto {
         image: first,
         animation: Some(frames),
+        ambient_color,
     })
 }
 
@@ -404,11 +407,68 @@ fn finish_image(image: DynamicImage) -> Result<LoadedPhoto, String> {
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let ambient_color = sample_ambient_color(&image);
 
     Ok(LoadedPhoto {
         image,
         animation: None,
+        ambient_color,
     })
+}
+
+/// Fast grid sample of a photo's dominant hue for a subtle ambient stage edge tint.
+pub fn sample_ambient_color(image: &ColorImage) -> Option<eframe::egui::Color32> {
+    let [w, h] = image.resolution();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pixels = image.pixels();
+    let cols = 16usize.min(w);
+    let rows = 12usize.min(h);
+    let mut r_sum = 0.0f32;
+    let mut g_sum = 0.0f32;
+    let mut b_sum = 0.0f32;
+    let mut weight_sum = 0.0f32;
+
+    for row in 0..rows {
+        let y = (row * h) / rows;
+        for col in 0..cols {
+            let x = (col * w) / cols;
+            let px = pixels[y * w + x];
+            if px.a() < 180 {
+                continue;
+            }
+            let r = px.r() as f32 / 255.0;
+            let g = px.g() as f32 / 255.0;
+            let b = px.b() as f32 / 255.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let sat = if max > 0.01 { (max - min) / max } else { 0.0 };
+            let lum = 0.2126_f32 * r + 0.7152_f32 * g + 0.0722_f32 * b;
+            // Favor mid-brightness, more colorful pixels so borders don't turn muddy gray.
+            let mid_bias = (1.0_f32 - (lum - 0.5_f32).abs() * 1.6_f32).max(0.15_f32);
+            let weight = mid_bias * (0.25_f32 + sat * 1.5_f32);
+            r_sum += r * weight;
+            g_sum += g * weight;
+            b_sum += b * weight;
+            weight_sum += weight;
+        }
+    }
+
+    if weight_sum <= 0.0 {
+        return None;
+    }
+    let avg_r = (r_sum / weight_sum).clamp(0.0, 1.0);
+    let avg_g = (g_sum / weight_sum).clamp(0.0, 1.0);
+    let avg_b = (b_sum / weight_sum).clamp(0.0, 1.0);
+    // Keep the tint refined and slightly luminous against dark obsidian #121218.
+    let peak = avg_r.max(avg_g).max(avg_b).max(0.001);
+    let lift = (0.72 / peak).clamp(0.75, 1.45);
+    Some(eframe::egui::Color32::from_rgb(
+        (avg_r * lift * 255.0).clamp(24.0, 235.0) as u8,
+        (avg_g * lift * 255.0).clamp(24.0, 235.0) as u8,
+        (avg_b * lift * 255.0).clamp(24.0, 235.0) as u8,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]

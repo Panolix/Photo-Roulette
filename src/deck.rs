@@ -70,6 +70,11 @@ impl Round {
         self.remaining.pop()
     }
 
+    /// Peek at the next item to be dealt without removing it (used for background preload).
+    pub fn peek_next(&self) -> Option<&Path> {
+        self.remaining.last().map(PathBuf::as_path)
+    }
+
     /// Record that the last dealt item was shown successfully.
     pub fn mark_dealt(&mut self, is_video: bool) {
         self.dealt = self.dealt.saturating_add(1);

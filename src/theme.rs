@@ -12,16 +12,72 @@ pub const CARD_BACK: Color32 = Color32::from_rgb(23, 23, 31);
 pub const PANEL_HOVER: Color32 = Color32::from_rgb(32, 32, 42);
 pub const BORDER: Color32 = Color32::from_rgb(41, 41, 53);
 pub const TEXT: Color32 = Color32::from_rgb(246, 243, 237);
-pub const MUTED: Color32 = Color32::from_rgb(151, 148, 161);
-pub const MUTED_DIM: Color32 = Color32::from_rgb(102, 100, 113);
+pub const MUTED: Color32 = Color32::from_rgb(156, 153, 168);
+pub const MUTED_DIM: Color32 = Color32::from_rgb(144, 141, 160);
 pub const ACCENT: Color32 = Color32::from_rgb(255, 77, 109);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 106, 131);
 pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(226, 57, 88);
 pub const INK: Color32 = Color32::from_rgb(24, 10, 15);
 pub const GOOD: Color32 = Color32::from_rgb(190, 235, 130);
+pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
+pub const SURFACE: Color32 = Color32::from_rgb(26, 26, 35);
 
+pub fn ease_out_calm(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(3)
+}
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// Draw a clean sculpted 6-tooth gear icon (Lucide-style proportions).
+pub fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r_outer = size * 0.46;
+    let r_inner = size * 0.33;
+    let teeth = 6usize;
+    let mut points = Vec::with_capacity(teeth * 4);
+    for i in 0..teeth {
+        let base = (i as f32 / teeth as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let step = std::f32::consts::TAU / (teeth as f32 * 4.0);
+        for (offset, radius) in [
+            (-step * 0.85, r_inner),
+            (-step * 0.48, r_outer),
+            (step * 0.48, r_outer),
+            (step * 0.85, r_inner),
+        ] {
+            let a = base + offset;
+            points.push(center + egui::vec2(a.cos(), a.sin()) * radius);
+        }
+    }
+    painter.add(egui::Shape::closed_line(
+        points,
+        Stroke::new(1.5_f32, color),
+    ));
+    painter.circle_stroke(center, size * 0.16, Stroke::new(1.5_f32, color));
+}
+
+// Unified 7-step type scale (all rendered in Space Grotesk for calm visual cohesion).
+pub const TYPE_DISPLAY_LG: f32 = 32.0;
+pub const TYPE_DISPLAY_MD: f32 = 26.0;
+pub const TYPE_DISPLAY_SM: f32 = 23.0;
+pub const TYPE_TITLE: f32 = 16.0;
+pub const TYPE_CTA: f32 = 14.5;
+pub const TYPE_BODY: f32 = 12.5;
+pub const TYPE_UI: f32 = 12.0;
+pub const TYPE_BADGE: f32 = 11.0;
+pub const TYPE_EYEBROW: f32 = 10.5;
+
+/// Single cohesive font family: Space Grotesk Bold for display/headings/wordmark.
 pub fn display_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("display".into()))
+    FontId::new(size, FontFamily::Name("bold".into()))
 }
 
 pub fn bold_font(size: f32) -> FontId {
@@ -32,7 +88,7 @@ pub fn body_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// Install the bundled fonts and the dark "photo booth" styling.
+/// Install the bundled Space Grotesk font family and calm dark "photo booth" styling.
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -48,12 +104,6 @@ pub fn install(ctx: &egui::Context) {
             "../assets/fonts/SpaceGrotesk-Bold.ttf"
         ))),
     );
-    fonts.font_data.insert(
-        "display".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/ArchivoBlack-Regular.ttf"
-        ))),
-    );
 
     let fallbacks = fonts
         .families
@@ -65,15 +115,14 @@ pub fn install(ctx: &egui::Context) {
     body.extend(fallbacks.iter().cloned());
     fonts.families.insert(FontFamily::Proportional, body);
 
-    let mut display = vec!["display".to_owned(), "body".to_owned()];
-    display.extend(fallbacks.iter().cloned());
-    fonts
-        .families
-        .insert(FontFamily::Name("display".into()), display);
-
     let mut bold = vec!["body_bold".to_owned(), "body".to_owned()];
     bold.extend(fallbacks.iter().cloned());
-    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), bold.clone());
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), bold);
 
     ctx.set_fonts(fonts);
 
@@ -127,15 +176,15 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(14.0, 8.0);
     style.spacing.interact_size.y = 32.0;
-    style.animation_time = 0.16;
+    style.animation_time = 0.20;
     style.text_styles = [
-        (egui::TextStyle::Heading, display_font(22.0)),
-        (egui::TextStyle::Body, body_font(15.0)),
-        (egui::TextStyle::Button, bold_font(14.0)),
-        (egui::TextStyle::Small, body_font(11.5)),
+        (egui::TextStyle::Heading, bold_font(TYPE_TITLE)),
+        (egui::TextStyle::Body, body_font(TYPE_BODY)),
+        (egui::TextStyle::Button, bold_font(TYPE_UI)),
+        (egui::TextStyle::Small, body_font(TYPE_BADGE)),
         (
             egui::TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
+            FontId::new(TYPE_UI, FontFamily::Monospace),
         ),
     ]
     .into();
@@ -161,8 +210,8 @@ pub fn fit_rect(container: Rect, aspect: f32) -> Rect {
 
 /// Little crop marks in the corners of the photo stage.
 pub fn corner_marks(painter: &egui::Painter, rect: Rect) {
-    let rect = rect.shrink(15.0);
-    let color = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 80);
+    let rect = rect.shrink(14.0);
+    let color = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 107);
     let stroke = Stroke::new(1.5_f32, color);
     let len = 14.0;
 

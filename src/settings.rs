@@ -22,9 +22,9 @@ pub enum MediaFilter {
 impl MediaFilter {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "ALL",
-            Self::Photos => "PHOTOS",
-            Self::Videos => "VIDEOS",
+            Self::All => "All",
+            Self::Photos => "Photos",
+            Self::Videos => "Videos",
         }
     }
 }
@@ -33,9 +33,12 @@ impl MediaFilter {
 #[serde(default)]
 pub struct Settings {
     pub last_folder: Option<PathBuf>,
+    pub last_folders: Vec<PathBuf>,
     pub recent_folders: Vec<PathBuf>,
     pub volume: f32,
     pub show_filenames: bool,
+    pub show_subfolder: bool,
+    pub ambient_glow: bool,
     pub ffmpeg_path: Option<PathBuf>,
     pub media_filter: MediaFilter,
     pub auto_deal_secs: Option<u64>,
@@ -51,9 +54,12 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             last_folder: None,
+            last_folders: Vec::new(),
             recent_folders: Vec::new(),
             volume: DEFAULT_VOLUME,
             show_filenames: false,
+            show_subfolder: false,
+            ambient_glow: true,
             ffmpeg_path: None,
             media_filter: MediaFilter::All,
             auto_deal_secs: None,
@@ -127,12 +133,21 @@ impl Settings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedRound {
     pub folder: PathBuf,
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
     pub media_filter: MediaFilter,
     pub last_shown: Option<PathBuf>,
     pub round: Round,
 }
 
 impl SavedRound {
+    pub fn resolved_folders(&self) -> Vec<PathBuf> {
+        if self.folders.is_empty() {
+            vec![self.folder.clone()]
+        } else {
+            self.folders.clone()
+        }
+    }
     pub fn load() -> Option<Self> {
         let path = config_path("session.json")?;
         let bytes = fs::read(path).ok()?;
@@ -218,9 +233,12 @@ mod tests {
     fn settings_round_trip() {
         let settings = Settings {
             last_folder: Some("/photos/cringe".into()),
+            last_folders: vec!["/photos/cringe".into(), "/photos/vacation".into()],
             recent_folders: vec!["/photos/cringe".into()],
             volume: 0.42,
             show_filenames: true,
+            show_subfolder: true,
+            ambient_glow: false,
             ffmpeg_path: Some("/opt/homebrew/bin/ffmpeg".into()),
             media_filter: MediaFilter::Videos,
             auto_deal_secs: Some(10),
@@ -235,8 +253,11 @@ mod tests {
         let restored: Settings = serde_json::from_str(&json).expect("deserialize settings");
 
         assert_eq!(restored.last_folder, settings.last_folder);
+        assert_eq!(restored.last_folders, settings.last_folders);
         assert!((restored.volume - settings.volume).abs() < f32::EPSILON);
         assert!(restored.show_filenames);
+        assert!(restored.show_subfolder);
+        assert!(!restored.ambient_glow);
         assert_eq!(restored.ffmpeg_path, settings.ffmpeg_path);
         assert_eq!(restored.media_filter, MediaFilter::Videos);
         assert_eq!(restored.auto_deal_secs, Some(10));
@@ -251,6 +272,8 @@ mod tests {
         let restored = parsed.normalized();
         assert_eq!(restored.volume, 1.0);
         assert!(!restored.show_filenames);
+        assert!(restored.ambient_glow);
+        assert!(restored.last_folders.is_empty());
         assert_eq!(restored.last_folder, None);
         assert_eq!(restored.media_filter, MediaFilter::All);
         assert!(restored.dramatic_suspense);

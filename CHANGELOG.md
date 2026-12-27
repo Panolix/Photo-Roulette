@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 - 2026-12-27
+
+- **Refined Booth redesign:** streamlined header with elevated **Options** pill (sculpted gear icon), larger photo stage, responsive bottom status bar with live coral round progress bar, custom smooth primary CTA with embedded `Space` keycap badge, and recent-folder quick-start pills on the empty stage.
+- **Unified typography & calm motion:** consolidated the app onto **Space Grotesk** (`Regular` + `Bold`) with a 7-step named type scale (`theme.rs`), baseline-aligned wordmark + tagline, matched `11px` / `24px` overlay pills, sentence-case dialog titles, dynamic Options drawer scroll height, calmer spinner/reveal/hover/press animations, and higher-contrast `MUTED_DIM` (`3.22:1` → `5.78:1` AA).
+- **Slide-over Options drawer & safety:** animated right-edge drawer with dimmed backdrop, two-step reset-round confirmation, modernized FFmpeg modal card, version & FFmpeg readiness footer, and lossless **`Z` Undo** floating chip after skipping (`X`).
+- **Multi-folder mixing & persistence:** **`+ Add`** in the top bar and **Options → + Add folder to mix…**, persistent/resumable mixed decks (`Settings::last_folders`, `SavedRound::folders`), and per-folder removal inside Options.
+- **Playback & party QoL:** non-overlapping Auto-Deal countdown strip above the stage card, background photo lookahead preload, fullscreen auto-hide chrome (`2.5s` idle), optional subfolder badge, toggleable ambient edge glow, `←`/`→` photo navigation, `P` pause for animated GIF/WebP, double-click fullscreen toggle, and `?` shortcuts cheat-sheet modal.
+
+## 1.2.1 - 2026-12-27
+
+- Migrated `eframe` to `0.38.1`, `rfd` to `0.18.0`, `rand` to `0.10.5`, and `serde` to `1.0.230` (0 RUSTSEC vulnerabilities).
+- Updated `cargo-deny-action` to `v2.1.5` and switched FFmpeg fetch to rolling BtbN LGPL builds with API digest verification.
+
 ## 1.2.0 - 2026-12-26
 
 - Fixed stuck video scrub state when a seek fails, kept historical photo load failures from skewing the round counter, paused video audio while scanning a new folder, and guarded keyboard shortcuts while dialogs are open.

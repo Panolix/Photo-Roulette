@@ -11,7 +11,7 @@ use crate::theme::{self, ACCENT, ACCENT_HOVER, TEXT};
 use crate::video::{self, TempAudio};
 use crate::widgets::format_duration;
 
-const REVEAL_SECONDS: f32 = 0.32;
+const REVEAL_SECONDS: f32 = 0.24;
 
 #[derive(Clone, Copy)]
 pub(crate) enum VideoAction {
@@ -20,6 +20,12 @@ pub(crate) enum VideoAction {
     BeginScrub(f64),
     UpdateScrub(f64),
     CommitScrub(f64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MediaOverlayOpts<'a> {
+    pub(crate) show_filename: bool,
+    pub(crate) subfolder_label: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -33,6 +39,7 @@ pub(crate) struct AnimationState {
     frames: Vec<AnimationFrame>,
     index: usize,
     next_frame_at: Instant,
+    paused: bool,
 }
 
 impl AnimationState {
@@ -44,6 +51,22 @@ impl AnimationState {
             frames,
             index: 0,
             next_frame_at: Instant::now() + first_delay,
+            paused: false,
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub(crate) fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused {
+            let delay = self
+                .frames
+                .get(self.index)
+                .map_or(Duration::from_millis(100), |frame| frame.delay);
+            self.next_frame_at = Instant::now() + delay;
         }
     }
 
@@ -52,7 +75,7 @@ impl AnimationState {
     }
 
     pub(crate) fn update(&mut self, texture: &mut egui::TextureHandle, ctx: &egui::Context) {
-        if self.frames.len() <= 1 {
+        if self.frames.len() <= 1 || self.paused {
             return;
         }
         let now = Instant::now();
@@ -72,6 +95,7 @@ pub(crate) struct CurrentPhoto {
     pub(crate) path: PathBuf,
     pub(crate) revealed_at: Instant,
     pub(crate) animation: Option<AnimationState>,
+    pub(crate) ambient_color: Option<Color32>,
 }
 
 impl CurrentPhoto {
@@ -79,6 +103,21 @@ impl CurrentPhoto {
         if let Some(animation) = self.animation.as_mut() {
             animation.update(&mut self.texture, ctx);
         }
+    }
+
+    pub(crate) fn toggle_animation_pause(&mut self) -> bool {
+        if let Some(animation) = self.animation.as_mut() {
+            animation.toggle_pause();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_animation_paused(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(AnimationState::is_paused)
     }
 
     pub(crate) fn current_frame_image(&self) -> Option<egui::ColorImage> {
@@ -326,7 +365,7 @@ fn draw_media_card(
     let aspect = texture_size[0] as f32 / texture_size[1] as f32;
     let container = card.shrink2(vec2(30.0, 26.0));
     let fitted = theme::fit_rect(container, aspect);
-    let scale = 0.985 + 0.015 * eased;
+    let scale = 0.992 + 0.008 * eased;
     let rect = egui::Rect::from_center_size(fitted.center(), fitted.size() * scale);
     let alpha = (eased * 255.0).round() as u8;
 
@@ -372,10 +411,10 @@ fn draw_filename_chip(
         .unwrap_or(fallback);
     let max_chars = (rect.width() / 7.5).clamp(10.0, 48.0) as usize;
     let name = theme::truncate_middle(name, max_chars);
-    let galley = painter.layout_no_wrap(name, theme::body_font(11.5), TEXT);
+    let galley = painter.layout_no_wrap(name, theme::body_font(theme::TYPE_BADGE), TEXT);
     let chip = egui::Rect::from_min_size(
         rect.left_bottom() + vec2(12.0, -galley.size().y - bottom_inset),
-        galley.size() + vec2(20.0, 10.0),
+        vec2(galley.size().x + 18.0, 24.0),
     );
     painter.rect(
         chip,
@@ -384,7 +423,33 @@ fn draw_filename_chip(
         Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
         StrokeKind::Inside,
     );
-    painter.galley(chip.min + vec2(10.0, 5.0), galley, TEXT);
+    painter.galley(
+        pos2(chip.left() + 9.0, chip.center().y - galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+}
+
+fn draw_subfolder_pill(painter: &egui::Painter, anchor: egui::Pos2, max_width: f32, label: &str) {
+    if max_width < 60.0 || label.is_empty() {
+        return;
+    }
+    let max_chars = (max_width / 7.2).clamp(8.0, 32.0) as usize;
+    let display = theme::truncate_middle(label, max_chars);
+    let galley = painter.layout_no_wrap(display, theme::bold_font(theme::TYPE_BADGE), TEXT);
+    let chip = egui::Rect::from_min_size(anchor, vec2(galley.size().x + 18.0, 24.0));
+    painter.rect(
+        chip,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(8, 8, 12, 200),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(chip.left() + 9.0, chip.center().y - galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
 }
 
 pub(crate) fn draw_photo(
@@ -392,7 +457,7 @@ pub(crate) fn draw_photo(
     painter: &egui::Painter,
     card: egui::Rect,
     current: &CurrentPhoto,
-    show_filename: bool,
+    overlay: MediaOverlayOpts<'_>,
     ctx: &egui::Context,
 ) {
     let Some((rect, reveal)) = draw_media_card(
@@ -405,7 +470,44 @@ pub(crate) fn draw_photo(
         return;
     };
 
-    if show_filename {
+    if let Some(label) = overlay.subfolder_label
+        && rect.height() > 90.0
+    {
+        draw_subfolder_pill(
+            painter,
+            rect.left_top() + vec2(12.0, 12.0),
+            rect.width() - 110.0,
+            label,
+        );
+    }
+
+    if current.is_animation_paused() && rect.height() > 90.0 {
+        let galley = painter.layout_no_wrap(
+            "❚❚ Paused".to_owned(),
+            theme::bold_font(theme::TYPE_BADGE),
+            TEXT,
+        );
+        let size = vec2(galley.size().x + 18.0, 24.0);
+        let pill =
+            egui::Rect::from_min_size(pos2(rect.right() - 12.0 - size.x, rect.top() + 12.0), size);
+        painter.rect(
+            pill,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(8, 8, 12, 210),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 120),
+            ),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(pill.left() + 9.0, pill.center().y - galley.size().y * 0.5),
+            galley,
+            TEXT,
+        );
+    }
+
+    if overlay.show_filename {
         draw_filename_chip(painter, rect, &current.path, "photo", 22.0);
     }
 
@@ -419,7 +521,7 @@ pub(crate) fn draw_video(
     painter: &egui::Painter,
     card: egui::Rect,
     video: &CurrentVideo,
-    show_filename: bool,
+    overlay: MediaOverlayOpts<'_>,
     buffering: bool,
     restart_icon: &egui::TextureHandle,
 ) -> Option<VideoAction> {
@@ -440,18 +542,19 @@ pub(crate) fn draw_video(
             .unwrap_or(0.0)
     };
 
-    // VIDEO badge with a small play triangle.
-    let label = if video.ended { "VIDEO ENDED" } else { "VIDEO" };
-    let galley = painter.layout_no_wrap(label.to_owned(), theme::bold_font(9.5), TEXT);
+    // Video badge with a small play triangle — matched 24px height & 11px font with adjacent pills.
+    let label = if video.ended { "Video ended" } else { "Video" };
+    let galley =
+        painter.layout_no_wrap(label.to_owned(), theme::bold_font(theme::TYPE_BADGE), TEXT);
     let pill = egui::Rect::from_min_size(
         rect.left_top() + vec2(12.0, 12.0),
-        galley.size() + vec2(30.0, 9.0),
+        vec2(galley.size().x + 30.0, 24.0),
     );
     painter.rect(
         pill,
-        CornerRadius::same(6),
+        CornerRadius::same(7),
         Color32::from_rgba_unmultiplied(8, 8, 12, 205),
-        Stroke::new(1.0_f32, Color32::from_white_alpha(36)),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
         StrokeKind::Inside,
     );
     let center_y = pill.center().y;
@@ -465,22 +568,45 @@ pub(crate) fn draw_video(
         ACCENT,
         Stroke::NONE,
     ));
-    painter.galley(pill.min + vec2(22.0, 4.5), galley, TEXT);
+    painter.galley(
+        pos2(pill.left() + 21.0, pill.center().y - galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+
+    if let Some(label) = overlay.subfolder_label
+        && rect.height() > 90.0
+    {
+        let x = pill.right() + 8.0;
+        let max_w = rect.right() - 12.0 - x;
+        draw_subfolder_pill(painter, pos2(x, pill.top()), max_w, label);
+    }
 
     if buffering {
-        let galley = painter.layout_no_wrap("BUFFERING…".to_owned(), theme::bold_font(9.5), ACCENT);
+        let galley = painter.layout_no_wrap(
+            "Buffering…".to_owned(),
+            theme::bold_font(theme::TYPE_BADGE),
+            ACCENT,
+        );
         let bubble = egui::Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + 22.0),
-            galley.size() + vec2(20.0, 10.0),
+            pos2(rect.center().x, rect.top() + 24.0),
+            vec2(galley.size().x + 20.0, 24.0),
         );
         painter.rect(
             bubble,
             CornerRadius::same(7),
             Color32::from_rgba_unmultiplied(8, 8, 12, 225),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(34)),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
             StrokeKind::Inside,
         );
-        painter.galley(bubble.min + vec2(10.0, 5.0), galley, ACCENT);
+        painter.galley(
+            pos2(
+                bubble.left() + 10.0,
+                bubble.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            ACCENT,
+        );
         return None;
     }
 
@@ -593,7 +719,7 @@ pub(crate) fn draw_video(
                 format_duration(display_target),
                 format_duration(duration)
             );
-            let galley = painter.layout_no_wrap(label, theme::body_font(10.0), TEXT);
+            let galley = painter.layout_no_wrap(label, theme::body_font(theme::TYPE_BADGE), TEXT);
             let bubble_size = galley.size() + vec2(16.0, 8.0);
             let bubble_x = (knob_x - bubble_size.x * 0.5)
                 .clamp(rect.left() + 8.0, rect.right() - bubble_size.x - 8.0);
@@ -612,7 +738,7 @@ pub(crate) fn draw_video(
         }
     }
 
-    if show_filename {
+    if overlay.show_filename {
         draw_filename_chip(painter, rect, &video.path, "video", 36.0);
     }
 
