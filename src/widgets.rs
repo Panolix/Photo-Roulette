@@ -343,6 +343,57 @@ pub(crate) fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egu
     )
 }
 
+/// Repeats the widest digit glyph for `digits` places, so a fixed-width slot
+/// stays wide enough even when the UI font uses proportional figures.
+pub(crate) fn widest_digit_repeat(
+    ui: &egui::Ui,
+    font: egui::FontId,
+    color: Color32,
+    digits: usize,
+) -> String {
+    let widest = ('0'..='9')
+        .max_by(|a, b| {
+            let wa = ui
+                .painter()
+                .layout_no_wrap(a.to_string(), font.clone(), color)
+                .size()
+                .x;
+            let wb = ui
+                .painter()
+                .layout_no_wrap(b.to_string(), font.clone(), color)
+                .size()
+                .x;
+            wa.total_cmp(&wb)
+        })
+        .unwrap_or('8');
+    widest.to_string().repeat(digits.max(1))
+}
+
+/// Paints `text` inside a fixed-width slot measured from `widest`, so changing
+/// counters (9 → 10) never push the controls that follow them in a row.
+pub(crate) fn fixed_width_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    widest: &str,
+    font: egui::FontId,
+    color: Color32,
+) -> egui::Response {
+    let widest_galley = ui
+        .painter()
+        .layout_no_wrap(widest.to_owned(), font.clone(), color);
+    let width = widest_galley.size().x.ceil();
+    let height = widest_galley.size().y;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+    response
+}
+
 pub(crate) fn format_duration(seconds: f64) -> String {
     let seconds = seconds.max(0.0).round() as u64;
     let hours = seconds / 3600;

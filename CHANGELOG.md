@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1 - 2026-12-28
+
+- **Zero-jitter round counter:** The dealt/total counter now paints inside a slot measured from the widest digit glyphs for the round size, so the progress bar and trailing badges stay fixed as counts grow (`9 → 10`, `99 → 100`).
+
 ## 1.3.0 - 2026-12-27
 
 - **Refined Booth redesign:** streamlined header with elevated **Options** pill (sculpted gear icon), larger photo stage, responsive bottom status bar with live coral round progress bar, custom smooth primary CTA with embedded `Space` keycap badge, and recent-folder quick-start pills on the empty stage.

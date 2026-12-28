@@ -1830,10 +1830,19 @@ impl PhotoRoulette {
                             .extra_letter_spacing(0.6),
                     );
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("{} / {}", round.dealt, round.total))
-                            .font(theme::bold_font(theme::TYPE_UI))
-                            .color(TEXT),
+                    // Fixed slot for the widest `dealt / total` pair so the
+                    // progress bar and trailing badges stay put as counts grow.
+                    let counter_font = theme::bold_font(theme::TYPE_UI);
+                    let digits = round.total.to_string().len().max(1);
+                    let digit_slot =
+                        widgets::widest_digit_repeat(ui, counter_font.clone(), TEXT, digits);
+                    let widest = format!("{digit_slot} / {digit_slot}");
+                    widgets::fixed_width_label(
+                        ui,
+                        &format!("{} / {}", round.dealt, round.total),
+                        &widest,
+                        counter_font,
+                        TEXT,
                     );
                     if round.total > 0 {
                         let bar_w = if wide { 96.0 } else { 58.0 };
