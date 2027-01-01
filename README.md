@@ -14,23 +14,25 @@ Everything stays local: no account, cloud service, upload or tracking.
 
 **[Download the latest release](https://github.com/Panolix/Photo-Roulette/releases/latest)**
 
+**Current release: v1.3.2** — [release notes](docs/releases/v1.3.2.md)
+
 <p align="center">
   <img src="docs/screenshot.webp" width="860" alt="Photo Roulette showing a sunset over the bay photo with its player controls, round progress and filename overlay">
 </p>
 
-**Deal a round** — one random photo or video at a time from a folder of 11 demo images. The footer tracks round progress, deal controls and shortcuts; the filename overlay is optional.
+**Deal a round** — one random photo or video at a time from a folder of 11 synthetic demo images. The footer tracks round progress, Back/Deal controls and shortcuts; the top bar opens Options, adds a folder to the mix or changes the folder.
 
 <table align="center">
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/tulip-rows.webp" alt="Photo Roulette showing a brightly coloured tulip field illustration as the first item of a round" width="100%"><br>
       <b>Every item once per round</b><br>
-      <sub>The shuffle bag deals each photo and video exactly once before a new round reshuffles the folder.</sub>
+      <sub>The shuffle bag deals each photo and video exactly once before a new round reshuffles the folder. A live progress bar, optional file-name badge and remembered volume keep the party moving.</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/neon-after-rain.webp" alt="Photo Roulette showing a stylised neon city reflection scene with bokeh lights" width="100%"><br>
       <b>Stage, controls and shortcuts</b><br>
-      <sub>Fullscreen, back, skip for the session, volume and auto-deal work with the keyboard or the big deal button.</sub>
+      <sub>The Refined Booth stage shows the current photo, round progress, file-name overlay, volume, Skip and Full screen controls. Options adds folder mixing, media filters, auto-deal timing and playback toggles.</sub>
     </td>
   </tr>
 </table>
@@ -39,12 +41,15 @@ Everything stays local: no account, cloud service, upload or tracking.
 
 ## Features
 
-- **Shuffle bag.** Every item is dealt once per round. Starting a new round reshuffles everything and avoids repeating the item that closed the previous round.
-- **Photos and videos.** Folder scanning and image/video decoding run in the background so the window stays responsive. Drag a folder or a pile of files onto the window to load it. Handles EXIF rotation, large images, transparency, HEIC/AVIF and many video formats.
-- **Video controls.** Click to pause/play, drag the timeline to seek, restart without advancing the round, adjust volume or press `M` to mute.
-- **Round controls.** `‹ BACK` / `Backspace` returns to the previous item without disturbing the round; fullscreen mode, optional filename overlay and remembered volume.
-- **Remembers your setup.** Last folder, volume, overlay preference, custom FFmpeg path and window geometry.
-- **Bundled FFmpeg in releases.** macOS, Windows and Linux packages include an LGPL FFmpeg build so video playback works offline.
+- **Shuffle bag rounds.** Every photo and video is dealt exactly once per round. Starting a new round reshuffles everything and avoids repeating the item that closed the previous round; stepping back through visited items never disturbs the remaining deck.
+- **Photos, videos and animated images.** Folder scanning and decoding run in the background, with lookahead preloading for the next photo. Drag a folder or a pile of files onto the window to load it. Handles EXIF rotation, large images, transparency, HEIC/AVIF, animated GIF/WebP and many video formats (MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG, 3GP).
+- **Mix folders.** Add several folders to one round with **+ Add** or the Options drawer, remove individual sources from the active mix, and resume the same mixed round after relaunch.
+- **Video controls.** Click to pause/play, drag the timeline to seek, restart without advancing the round, adjust volume or press `M` to mute. Audio is extracted once per video and cached for replay, silent videos skip audio extraction, and stale frames after a seek or hitch are discarded so video stays in sync.
+- **Round navigation and rescue.** `‹ Back` / `Backspace` returns through dealt items without disturbing the round; `Space` / Deal steps forward through visited items before drawing a new card. Skip an item for the session with `X` and undo with `Z` within 10 seconds. Copy the current photo (`C`) in the background or reveal it in the file manager (`E`) without freezing the UI.
+- **Party options.** The Options drawer holds the media filter (All / Photos / Videos), auto-deal timer (Off / 5s / 10s / 15s) with a countdown that pauses while dialogs are open, dramatic or instant suspense, video looping, resume-round, subfolder badge, ambient edge glow, reduce-motion and recent folders. `?` opens the shortcut cheat-sheet.
+- **Stage and fullscreen.** Fullscreen mode auto-hides chrome after 2.5 seconds and uses floating overlays; filename badges are optional, volume is remembered, and window geometry is restored only to a connected monitor.
+- **Remembers your setup.** Last folders, active mix, volume, overlay and badge preferences, media filter, auto-deal timer, playback toggles, custom FFmpeg path and window geometry are saved. Round progress and skips live in `session.json`.
+- **Bundled FFmpeg in releases.** macOS, Windows and Linux packages include an LGPL FFmpeg build so video playback works offline; helper processes and temporary files are cleaned up on exit.
 
 ## Installation
 
@@ -64,7 +69,7 @@ Installers are larger than the app itself because they bundle FFmpeg for offline
 
 Release packages include [ffmpeg](https://ffmpeg.org/), so videos work without a separate install. The app looks for FFmpeg next to the executable, in its `ffmpeg/` subfolder, in common install locations and in `PATH`. A custom path chosen through **Locate ffmpeg** takes precedence over these defaults and is remembered.
 
-Videos up to 1920 px at 30 fps are decoded; audio is extracted as compact AAC/M4A with a WAV fallback. Supported formats include MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG and 3GP.
+Videos up to 1920 px at 30 fps are decoded; videos with audio get one cached AAC/M4A extraction (with a WAV fallback) reused for seeking, looping and replay. Supported formats include MP4, MOV, M4V, WMV, AVI, MKV, WebM, FLV, MPEG and 3GP. Animated GIF and WebP play in-window and can be paused with `P`.
 
 Release builds use `packaging/ffmpeg/`: macOS builds an Apple Silicon (arm64) LGPL FFmpeg from source, while Windows and Linux download pinned BtbN LGPL builds and verify their SHA-256 checksums. The bundled builds are unmodified LGPL redistributions with license and source information included in each package — see [`packaging/ffmpeg/README.md`](packaging/ffmpeg/README.md).
 
@@ -99,7 +104,7 @@ git clone https://github.com/Panolix/Photo-Roulette.git
 cd Photo-Roulette
 cargo run --release
 
-# Or start with a folder already loaded
+# Or start with one or more folders/files already loaded
 cargo run --release -- ~/Pictures/photos
 ```
 
@@ -112,7 +117,7 @@ Platform build requirements:
 The release build is recommended; debug builds decode photos and video at debug speed.
 
 ```sh
-photo-roulette [FOLDER]              # optionally load a folder on startup
+photo-roulette [FOLDER_OR_FILE ...]  # optionally load folders/files on startup
 photo-roulette -h | --help           # show usage and controls
 photo-roulette -V | --version        # print the version
 photo-roulette --smoke-test [FOLDER] # open, verify startup, and exit (CI)
@@ -137,7 +142,7 @@ Photos: JPG, PNG, GIF, WebP, BMP, TIFF, QOI, TGA, HDR, EXR and more. On macOS, H
 
 Folders are scanned recursively; hidden folders and macOS photo libraries/app bundles are ignored. Unreadable files are skipped automatically. Scanning can be cancelled and never blocks the window.
 
-Settings are stored as JSON in the platform config directory (`~/Library/Application Support/com.panolix.photoroulette/settings.json` on macOS, `%APPDATA%\PhotoRoulette\settings.json` on Windows, `~/.config/photo-roulette/settings.json` on Linux) and contain the last folder, volume, overlay preference and optional custom FFmpeg path. Delete the file to reset.
+Settings are stored as JSON in the platform config directory (`~/Library/Application Support/com.panolix.photoroulette/settings.json` on macOS, `%APPDATA%\PhotoRoulette\settings.json` on Windows, `~/.config/photo-roulette/settings.json` on Linux) and hold recent folders, active mix, volume, overlay and badge preferences, media filter, auto-deal timer, playback toggles, custom FFmpeg path and window geometry. Current round progress and skipped items are kept in `session.json` beside it. Delete those files to reset.
 
 ## Development
 
