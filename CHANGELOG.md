@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.2 - 2027-01-01
+
+- **Playback catch-up:** when video playback falls behind after a seek, resize or CPU hiccup, stale decoded frames are discarded instead of sliding the presentation clock forward and leaving video permanently delayed behind audio; end/error messages remain visible under an active drop budget.
+- **Audio & cleanup hardening:** silent videos skip audio extraction entirely, in-flight FFmpeg helpers are tracked and terminated on exit, and partial temporary audio files are removed.
+- **Resilient media loading:** mismatched file extensions are read by content sniffing, animated GIF/WebP honour orientation metadata, decoded frames are shared via `Arc`, and macOS `sips` temp conversions are cleaned up on failure and at exit.
+- **Round & undo correctness:** an in-flight dealt card returns to the deck when saving mid-load (no lost card on exit), skipping while awaiting advances past the pending load, excluding while stepped back moves to the next forward item, excluding during a load is ignored, and saved-round folder comparison uses canonical deduplicated roots.
+- **Clipboard without freezes:** `C` copies the current photo on a background thread with busy feedback and panic-safe error handling.
+- **Dialogs & accessibility:** shared modal shell with vector close buttons, backdrop click-to-close, focus-ring painting, `Esc` closes the active dialog or exits fullscreen, the auto-deal countdown freezes while a dialog/drawer is open, and the Options drawer scrolls inside the height left after its fixed footer.
+- **Platform polish:** restored window geometry is validated against real monitors (Windows enumeration, Linux `xrandr` on X11, sane bounds elsewhere), Windows reveal strips the `\\?\` prefix, Linux reveal uses FreeDesktop `ShowItems` before `xdg-open`, and the macOS bundle `CFBundleVersion` matches the app version.
+- **Maintenance:** FFmpeg dialog remembers pending folders and resumes loading once FFmpeg is configured; recent-folder chips list only existing folders; dropped unused `eframe` persistence; updated `zbus` to 5.19.3; added regression tests for deck restore, history removal, extension sniffing, playback catch-up, drop-budget notices, and silent-video audio skipping; macOS Clippy build fix for the monitor-overlap helper.
+
 ## 1.3.1 - 2026-12-28
 
 - **Zero-jitter round counter:** The dealt/total counter now paints inside a slot measured from the widest digit glyphs for the round size, so the progress bar and trailing badges stay fixed as counts grow (`9 → 10`, `99 → 100`).

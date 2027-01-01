@@ -131,6 +131,10 @@ pub(crate) fn window_rect_visible(pos: [f32; 2], size: [f32; 2]) -> bool {
     if !pos.iter().all(|value| value.is_finite()) {
         return false;
     }
+    // `size` is only consulted by the Windows monitor enumeration and the
+    // Linux xrandr overlap check; macOS uses the sane-bounds fallback.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = size;
     #[cfg(windows)]
     {
         use std::ffi::c_void;

@@ -25,6 +25,9 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
+      - name: Checkout release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Resolve tag
         id: tag
         env:
@@ -43,9 +46,19 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
-          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 0
+          fi
+          NOTES="docs/releases/${TAG}.md"
+          if [ -f "$NOTES" ]; then
+            echo "Using release notes from $NOTES"
+            gh release create "$TAG" --repo "$REPO" --draft \
+              --title "Photo Roulette v${TAG#v}" --notes-file "$NOTES"
+          else
             gh release create "$TAG" --repo "$REPO" --draft \
               --title "Photo Roulette v${TAG#v}" --generate-notes
+          fi
 
   build:
     name: Package (${{ matrix.name }})
