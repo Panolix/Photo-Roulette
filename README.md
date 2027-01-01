@@ -15,8 +15,27 @@ Everything stays local: no account, cloud service, upload or tracking.
 **[Download the latest release](https://github.com/Panolix/Photo-Roulette/releases/latest)**
 
 <p align="center">
-  <img src="docs/screenshot.png" width="760" alt="Photo Roulette showing a photo with its player controls">
+  <img src="docs/screenshot.webp" width="860" alt="Photo Roulette showing a sunset over the bay photo with its player controls, round progress and filename overlay">
 </p>
+
+**Deal a round** — one random photo or video at a time from a folder of 11 demo images. The footer tracks round progress, deal controls and shortcuts; the filename overlay is optional.
+
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/tulip-rows.webp" alt="Photo Roulette showing a brightly coloured tulip field illustration as the first item of a round" width="100%"><br>
+      <b>Every item once per round</b><br>
+      <sub>The shuffle bag deals each photo and video exactly once before a new round reshuffles the folder.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/neon-after-rain.webp" alt="Photo Roulette showing a stylised neon city reflection scene with bokeh lights" width="100%"><br>
+      <b>Stage, controls and shortcuts</b><br>
+      <sub>Fullscreen, back, skip for the session, volume and auto-deal work with the keyboard or the big deal button.</sub>
+    </td>
+  </tr>
+</table>
+
+*(Screenshots use original synthetic demo images.)*
 
 ## Features
 
