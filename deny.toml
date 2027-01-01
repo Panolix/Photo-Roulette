@@ -1,5 +1,12 @@
 [advisories]
 version = 2
+# Keep in sync with .cargo/audit.toml: these affect only the Linux
+# accessibility stack (quick-xml via zbus_xml) and are not reachable from
+# media parsing paths.
+ignore = [
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]
 
 [licenses]
 version = 2

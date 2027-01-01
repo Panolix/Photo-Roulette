@@ -57,6 +57,7 @@ Release builds use `packaging/ffmpeg/`: macOS builds an Apple Silicon (arm64) LG
 | Mix multiple folders | `+ Add` in the top bar, or **Options → + Add folder to mix…** |
 | Deal the next item | Big button, or press `Space` / `→` (steps forward first after going back) |
 | Go back one item | `‹ Back`, `Backspace`, or `←` on photos |
+| Exit fullscreen | `Esc` (when no dialog is open) |
 | Pause / play video or GIF | Click the video, or press `P` (replays ended video; pauses animated GIF/WebP) |
 | Seek video | Drag the timeline, or use `←` / `→` (±5s) |
 | Restart video | Circular arrow on the video, or press `R` |

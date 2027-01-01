@@ -5,6 +5,9 @@ use std::fmt;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,12 +43,12 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 pub struct AnimationFrame {
-    pub image: ColorImage,
+    pub image: Arc<ColorImage>,
     pub delay: Duration,
 }
 
 pub struct LoadedPhoto {
-    pub image: ColorImage,
+    pub image: Arc<ColorImage>,
     pub animation: Option<Vec<AnimationFrame>>,
     pub ambient_color: Option<eframe::egui::Color32>,
 }
@@ -166,7 +169,7 @@ pub fn load_photo(path: &Path) -> Result<LoadedPhoto, String> {
         {
             let png = convert_with_sips(path)?;
             let result = decode_image(&png);
-            let _ = fs::remove_file(&png);
+            remove_sips_temp(&png);
             return result;
         }
 
@@ -224,14 +227,18 @@ fn try_load_animation(path: &Path) -> Option<LoadedPhoto> {
     let frames = match ext.as_str() {
         "gif" => {
             let decoder = GifDecoder::new(reader).ok()?;
-            collect_animation_frames(decoder.into_frames())?
+            collect_animation_frames(decoder.into_frames(), Orientation::NoTransforms)?
         }
         "webp" => {
-            let decoder = WebPDecoder::new(reader).ok()?;
+            let mut decoder = WebPDecoder::new(reader).ok()?;
             if !decoder.has_animation() {
                 return None;
             }
-            collect_animation_frames(decoder.into_frames())?
+            let orientation = decoder
+                .orientation()
+                .ok()
+                .unwrap_or(Orientation::NoTransforms);
+            collect_animation_frames(decoder.into_frames(), orientation)?
         }
         _ => return None,
     };
@@ -240,7 +247,7 @@ fn try_load_animation(path: &Path) -> Option<LoadedPhoto> {
         return None;
     }
 
-    let first = frames[0].image.clone();
+    let first = Arc::clone(&frames[0].image);
     let ambient_color = sample_ambient_color(&first);
     Some(LoadedPhoto {
         image: first,
@@ -249,7 +256,10 @@ fn try_load_animation(path: &Path) -> Option<LoadedPhoto> {
     })
 }
 
-fn collect_animation_frames<'a>(frames: image::Frames<'a>) -> Option<Vec<AnimationFrame>> {
+fn collect_animation_frames<'a>(
+    frames: image::Frames<'a>,
+    orientation: Orientation,
+) -> Option<Vec<AnimationFrame>> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
 
@@ -266,7 +276,10 @@ fn collect_animation_frames<'a>(frames: image::Frames<'a>) -> Option<Vec<Animati
         };
 
         let rgba = frame.into_buffer();
-        let dyn_img = DynamicImage::ImageRgba8(rgba);
+        let mut dyn_img = DynamicImage::ImageRgba8(rgba);
+        if orientation != Orientation::NoTransforms {
+            dyn_img.apply_orientation(orientation);
+        }
         let dyn_img = if dyn_img.width().max(dyn_img.height()) > MAX_ANIMATION_DIMENSION {
             dyn_img.thumbnail(MAX_ANIMATION_DIMENSION, MAX_ANIMATION_DIMENSION)
         } else {
@@ -280,7 +293,7 @@ fn collect_animation_frames<'a>(frames: image::Frames<'a>) -> Option<Vec<Animati
         total_bytes = total_bytes.saturating_add(frame_bytes);
         let size = [rgba.width() as usize, rgba.height() as usize];
         out.push(AnimationFrame {
-            image: ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+            image: Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())),
             delay,
         });
     }
@@ -371,7 +384,13 @@ fn is_readable_media(path: &Path) -> bool {
         }
     }
 
-    image::image_dimensions(path).is_ok()
+    let Ok(reader) = ImageReader::open(path) else {
+        return false;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return false;
+    };
+    reader.into_dimensions().is_ok()
 }
 
 fn decode_image(path: &Path) -> Result<LoadedPhoto, String> {
@@ -410,7 +429,7 @@ fn finish_image(image: DynamicImage) -> Result<LoadedPhoto, String> {
     let ambient_color = sample_ambient_color(&image);
 
     Ok(LoadedPhoto {
-        image,
+        image: Arc::new(image),
         animation: None,
         ambient_color,
     })
@@ -496,7 +515,7 @@ fn decode_with_ffmpeg(path: &Path) -> Result<LoadedPhoto, String> {
             "-f",
             "image2pipe",
             "-vcodec",
-            "png",
+            "bmp",
             "-",
         ])
         .stdout(Stdio::piped())
@@ -518,6 +537,27 @@ fn decode_with_ffmpeg(path: &Path) -> Result<LoadedPhoto, String> {
 }
 
 #[cfg(target_os = "macos")]
+static SIPS_TEMP_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+fn remove_sips_temp(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Ok(mut files) = SIPS_TEMP_FILES.lock() {
+        files.retain(|item| item != path);
+    }
+}
+
+/// Best-effort cleanup of any in-flight temporary conversions on app exit.
+pub(crate) fn cleanup_temp_files() {
+    #[cfg(target_os = "macos")]
+    if let Ok(mut files) = SIPS_TEMP_FILES.lock() {
+        for path in files.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn convert_with_sips(path: &Path) -> Result<PathBuf, String> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -527,6 +567,9 @@ fn convert_with_sips(path: &Path) -> Result<PathBuf, String> {
         std::process::id()
     ));
     let _ = fs::remove_file(&output);
+    if let Ok(mut files) = SIPS_TEMP_FILES.lock() {
+        files.push(output.clone());
+    }
 
     let result = std::process::Command::new("sips")
         .args([
@@ -540,10 +583,13 @@ fn convert_with_sips(path: &Path) -> Result<PathBuf, String> {
         .arg("--out")
         .arg(&output)
         .output()
-        .map_err(|error| format!("could not run sips: {error}"))?;
+        .map_err(|error| {
+            remove_sips_temp(&output);
+            format!("could not run sips: {error}")
+        })?;
 
     if !result.status.success() || !output.is_file() {
-        let _ = fs::remove_file(&output);
+        remove_sips_temp(&output);
         let message = String::from_utf8_lossy(&result.stderr);
         let message = message.trim();
         return Err(if message.is_empty() {
@@ -672,6 +718,26 @@ mod tests {
         assert_eq!(library.media.len(), 2);
         assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 2);
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reads_mismatched_extension_by_content_sniffing() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be sane")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "photo-roulette-sniff-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create test folder");
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([12, 200, 99]));
+        // PNG bytes intentionally saved with a .jpg extension.
+        image.save(root.join("actually_png.jpg")).expect("save png");
+        let library = collect_media(std::slice::from_ref(&root)).expect("folder should scan");
+        assert_eq!(library.media.len(), 1);
+        assert!(load_photo(&library.media[0]).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 

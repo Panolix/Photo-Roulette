@@ -45,6 +45,7 @@ pub struct Settings {
     pub dramatic_suspense: bool,
     pub loop_videos: bool,
     pub resume_round: bool,
+    pub reduce_motion: bool,
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
     pub window_maximized: bool,
@@ -66,6 +67,7 @@ impl Default for Settings {
             dramatic_suspense: true,
             loop_videos: false,
             resume_round: true,
+            reduce_motion: false,
             window_size: None,
             window_pos: None,
             window_maximized: false,
@@ -142,11 +144,19 @@ pub struct SavedRound {
 
 impl SavedRound {
     pub fn resolved_folders(&self) -> Vec<PathBuf> {
-        if self.folders.is_empty() {
+        let mut folders = if self.folders.is_empty() {
             vec![self.folder.clone()]
         } else {
             self.folders.clone()
+        };
+        for folder in &mut folders {
+            if let Ok(canonical) = fs::canonicalize(&*folder) {
+                *folder = canonical;
+            }
         }
+        folders.sort();
+        folders.dedup();
+        folders
     }
     pub fn load() -> Option<Self> {
         let path = config_path("session.json")?;
@@ -245,6 +255,7 @@ mod tests {
             dramatic_suspense: false,
             loop_videos: true,
             resume_round: true,
+            reduce_motion: true,
             window_size: Some([1200.0, 900.0]),
             window_pos: Some([100.0, 80.0]),
             window_maximized: false,
@@ -263,6 +274,7 @@ mod tests {
         assert_eq!(restored.auto_deal_secs, Some(10));
         assert!(!restored.dramatic_suspense);
         assert!(restored.loop_videos);
+        assert!(restored.reduce_motion);
         assert_eq!(restored.window_size, Some([1200.0, 900.0]));
     }
 
@@ -278,6 +290,7 @@ mod tests {
         assert_eq!(restored.media_filter, MediaFilter::All);
         assert!(restored.dramatic_suspense);
         assert!(restored.resume_round);
+        assert!(!restored.reduce_motion);
 
         let negative = Settings {
             volume: -0.5,

@@ -27,6 +27,71 @@ const MAX_STDERR_BYTES: usize = 4096;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CUSTOM_FFMPEG: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static IN_PROGRESS_TEMP_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn is_cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || SHUTDOWN.load(Ordering::Relaxed)
+}
+
+fn register_pid(pid: u32) {
+    if let Ok(mut pids) = ACTIVE_PIDS.lock()
+        && !pids.contains(&pid)
+    {
+        pids.push(pid);
+    }
+}
+
+fn unregister_pid(pid: u32) {
+    if let Ok(mut pids) = ACTIVE_PIDS.lock() {
+        pids.retain(|item| *item != pid);
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut command);
+        let _ = command.status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Stop any in-flight ffmpeg helpers and remove partial temp audio on app exit.
+pub(crate) fn shutdown_all() {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+    let pids: Vec<u32> = ACTIVE_PIDS
+        .lock()
+        .map(|mut pids| pids.drain(..).collect())
+        .unwrap_or_default();
+    for pid in pids {
+        kill_pid(pid);
+    }
+    if let Ok(mut files) = IN_PROGRESS_TEMP_FILES.lock() {
+        for path in files.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 /// Shared temporary audio file that deletes itself once the last holder drops.
 #[derive(Debug)]
@@ -79,6 +144,10 @@ impl AudioPlayer {
 
     pub fn position(&self) -> Duration {
         self.player.get_pos()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.player.empty()
     }
 }
 
@@ -143,36 +212,37 @@ fn run(
         return;
     };
 
-    if cancel.load(Ordering::Relaxed) {
+    if is_cancelled(&cancel) {
         return;
     }
 
-    let (width, height, poster) = match extract_poster(&ffmpeg, &path, start_offset) {
+    let (width, height, poster) = match extract_poster(&ffmpeg, &path, start_offset, &cancel) {
         Ok(value) => value,
         Err(error) => {
-            if !cancel.load(Ordering::Relaxed) {
+            if !is_cancelled(&cancel) {
                 let _ = tx.send(VideoMessage::Error(error));
             }
             return;
         }
     };
 
-    if cancel.load(Ordering::Relaxed) {
+    if is_cancelled(&cancel) {
         return;
     }
 
     // Extract the full audio track once so every seek/replay reuses it.
     let audio = cached_audio.or_else(|| {
-        extract_audio(&ffmpeg, &path).map(|audio_path| Arc::new(TempAudio { path: audio_path }))
+        extract_audio(&ffmpeg, &path, &cancel)
+            .map(|audio_path| Arc::new(TempAudio { path: audio_path }))
     });
 
-    if cancel.load(Ordering::Relaxed) {
+    if is_cancelled(&cancel) {
         return;
     }
 
     let duration = cached_duration.or_else(|| probe_duration(&path));
 
-    if cancel.load(Ordering::Relaxed) {
+    if is_cancelled(&cancel) {
         return;
     }
 
@@ -185,15 +255,19 @@ fn run(
             return;
         }
     };
+    let frame_pid = frame_child.id();
+    register_pid(frame_pid);
 
     if tx.send(VideoMessage::Ready(info)).is_err() || tx.send(VideoMessage::Frame(poster)).is_err()
     {
         stop_child(&mut frame_child);
+        unregister_pid(frame_pid);
         return;
     }
 
     let Some(mut stdout) = frame_child.stdout.take() else {
         stop_child(&mut frame_child);
+        unregister_pid(frame_pid);
         let _ = tx.send(VideoMessage::Error(
             "Could not read frames from ffmpeg.".to_owned(),
         ));
@@ -224,6 +298,7 @@ fn run(
     let frame_size = width.saturating_mul(height).saturating_mul(4);
     if frame_size == 0 {
         stop_child(&mut frame_child);
+        unregister_pid(frame_pid);
         let _ = tx.send(VideoMessage::Error("Video has no video frames.".to_owned()));
         return;
     }
@@ -234,7 +309,7 @@ fn run(
     let mut cancelled = false;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if is_cancelled(&cancel) {
             cancelled = true;
             break;
         }
@@ -254,7 +329,11 @@ fn run(
             }
             Ok(false) => break,
             Err(error) => {
-                failed = Some(error);
+                if is_cancelled(&cancel) {
+                    cancelled = true;
+                } else {
+                    failed = Some(error);
+                }
                 break;
             }
         }
@@ -262,6 +341,7 @@ fn run(
 
     if cancelled {
         stop_child(&mut frame_child);
+        unregister_pid(frame_pid);
         if let Some(Some(handle)) = stderr_handle {
             let _ = handle.join();
         }
@@ -269,6 +349,7 @@ fn run(
     }
 
     let status = frame_child.wait().ok();
+    unregister_pid(frame_pid);
     let stderr_text = stderr_handle
         .flatten()
         .and_then(|handle| handle.join().ok())
@@ -332,13 +413,14 @@ fn extract_poster(
     ffmpeg: &Path,
     path: &Path,
     start_offset: f64,
+    cancel: &AtomicBool,
 ) -> Result<(usize, usize, ColorImage), String> {
     let mut command = ffmpeg_command(ffmpeg);
     command.args(["-v", "error", "-nostdin"]);
     if start_offset > 0.0 {
         command.arg("-ss").arg(format!("{start_offset:.3}"));
     }
-    let output = command
+    let mut child = command
         .arg("-i")
         .arg(path)
         .arg("-map")
@@ -349,20 +431,70 @@ fn extract_poster(
         ))
         // BMP is dependency-free in FFmpeg builds that disable zlib.
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "-"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| format!("ffmpeg could not start: {error}"))?;
+    let pid = child.id();
+    register_pid(pid);
 
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr);
+    let Some(mut stdout) = child.stdout.take() else {
+        stop_child(&mut child);
+        unregister_pid(pid);
+        return Err("Could not capture ffmpeg output.".to_owned());
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        stop_child(&mut child);
+        unregister_pid(pid);
+        return Err("Could not capture ffmpeg errors.".to_owned());
+    };
+    let stdout_handle = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    });
+
+    let status = loop {
+        if is_cancelled(cancel) {
+            stop_child(&mut child);
+            unregister_pid(pid);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err("cancelled".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(error) => {
+                stop_child(&mut child);
+                unregister_pid(pid);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("ffmpeg could not finish: {error}"));
+            }
+        }
+    };
+    unregister_pid(pid);
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
         return Err(format!(
             "ffmpeg couldn't read this video: {}",
-            message.trim().lines().next().unwrap_or("unknown error")
+            stderr_text.lines().next().unwrap_or("unknown error")
         ));
     }
+    if stdout_bytes.is_empty() {
+        return Err("ffmpeg couldn't read this video: no poster frame".to_owned());
+    }
 
-    let image = ImageReader::new(std::io::Cursor::new(output.stdout))
+    let image = ImageReader::new(std::io::Cursor::new(stdout_bytes))
         .with_guessed_format()
         .map_err(|error| format!("video frame error: {error}"))?
         .decode()
@@ -375,7 +507,59 @@ fn extract_poster(
     Ok((width, height, image))
 }
 
-fn extract_audio(ffmpeg: &Path, path: &Path) -> Option<PathBuf> {
+fn has_audio_stream(ffmpeg: &Path, path: &Path) -> bool {
+    let probe = ffprobe().or_else(|| {
+        let name = if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+        ffmpeg
+            .parent()
+            .map(|parent| parent.join(name))
+            .filter(|candidate| candidate.is_file())
+    });
+    if let Some(probe) = probe {
+        let output = ffmpeg_command(&probe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            return !String::from_utf8_lossy(&output.stdout).trim().is_empty();
+        }
+    }
+    // Fallback: ffmpeg's stream summary on stderr mentions "Audio:".
+    let output = ffmpeg_command(ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(output) => String::from_utf8_lossy(&output.stderr).contains("Audio:"),
+        Err(_) => true,
+    }
+}
+
+fn extract_audio(ffmpeg: &Path, path: &Path, cancel: &AtomicBool) -> Option<PathBuf> {
+    if is_cancelled(cancel) || !has_audio_stream(ffmpeg, path) {
+        return None;
+    }
     // Prefer a small AAC/M4A track. It keeps hours-long videos from creating
     // gigantic temporary WAV files. Fall back to WAV if this ffmpeg build has
     // no AAC encoder.
@@ -394,8 +578,14 @@ fn extract_audio(ffmpeg: &Path, path: &Path) -> Option<PathBuf> {
             "mp4",
         ],
         256,
+        cancel,
     )
-    .or_else(|| extract_audio_as(ffmpeg, path, "wav", &["-c:a", "pcm_s16le"], 44))
+    .or_else(|| {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        extract_audio_as(ffmpeg, path, "wav", &["-c:a", "pcm_s16le"], 44, cancel)
+    })
 }
 
 fn extract_audio_as(
@@ -404,9 +594,16 @@ fn extract_audio_as(
     extension: &str,
     codec_args: &[&str],
     minimum_size: u64,
+    cancel: &AtomicBool,
 ) -> Option<PathBuf> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     let output = temp_file(extension);
-    let result = ffmpeg_command(ffmpeg)
+    if let Ok(mut files) = IN_PROGRESS_TEMP_FILES.lock() {
+        files.push(output.clone());
+    }
+    let mut child = match ffmpeg_command(ffmpeg)
         .args(["-v", "error", "-nostdin"])
         .arg("-i")
         .arg(path)
@@ -414,15 +611,51 @@ fn extract_audio_as(
         .args(codec_args)
         .arg("-y")
         .arg(&output)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            if let Ok(mut files) = IN_PROGRESS_TEMP_FILES.lock() {
+                files.retain(|item| item != &output);
+            }
+            let _ = fs::remove_file(&output);
+            return None;
+        }
+    };
+    let pid = child.id();
+    register_pid(pid);
 
-    let ok = result.is_ok_and(|status| status.success())
+    let mut success = false;
+    loop {
+        if is_cancelled(cancel) {
+            stop_child(&mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                success = status.success();
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                stop_child(&mut child);
+                break;
+            }
+        }
+    }
+    unregister_pid(pid);
+    if let Ok(mut files) = IN_PROGRESS_TEMP_FILES.lock() {
+        files.retain(|item| item != &output);
+    }
+
+    let ok = success
         && output
             .metadata()
             .is_ok_and(|metadata| metadata.len() > minimum_size);
-    if ok {
+    if ok && !is_cancelled(cancel) {
         Some(output)
     } else {
         let _ = fs::remove_file(output);
@@ -713,6 +946,56 @@ mod tests {
         assert!((perceptual_volume(0.5) - 0.25).abs() < f32::EPSILON);
         assert_eq!(perceptual_volume(1.0), 1.0);
         assert_eq!(perceptual_volume(2.0), 1.0);
+    }
+
+    #[test]
+    fn silent_video_skips_audio_extraction() {
+        let Some(ffmpeg) = ffmpeg() else {
+            eprintln!("skipping silent video test: ffmpeg is not installed");
+            return;
+        };
+        let dir = fixture_dir("silent-video");
+        let video = dir.join("silent.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=30",
+                "-t",
+                "0.5",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-y",
+            ])
+            .arg(&video)
+            .status()
+            .expect("run ffmpeg fixture");
+        assert!(status.success(), "ffmpeg could not create the test video");
+
+        let load = start(video, 0.0, None, None).expect("start silent decode");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut info = None;
+        while Instant::now() < deadline {
+            match load.rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(VideoMessage::Ready(ready)) => info = Some(ready),
+                Ok(VideoMessage::Frame(_)) => break,
+                Ok(VideoMessage::End) => break,
+                Ok(VideoMessage::Error(error)) => panic!("silent video error: {error}"),
+                Err(_) => break,
+            }
+        }
+        let info = info.expect("silent video should still report Ready");
+        assert!(
+            info.audio.is_none(),
+            "video with no audio stream should not extract audio"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

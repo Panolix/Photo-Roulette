@@ -70,6 +70,14 @@ impl Round {
         self.remaining.pop()
     }
 
+    /// Put an in-flight dealt item back into the queue (used when persisting a
+    /// session mid-load so exiting doesn't lose the card).
+    pub fn restore_pending(&mut self, path: PathBuf) {
+        if !self.remaining.contains(&path) {
+            self.remaining.push(path);
+        }
+    }
+
     /// Peek at the next item to be dealt without removing it (used for background preload).
     pub fn peek_next(&self) -> Option<&Path> {
         self.remaining.last().map(PathBuf::as_path)
@@ -198,6 +206,21 @@ mod tests {
         round.mark_unreadable();
         assert_eq!(round.total, 3);
         assert_eq!(round.dealt, 0);
+    }
+
+    #[test]
+    fn restore_pending_puts_in_flight_card_back_without_changing_total() {
+        let photos = photos(3);
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut round = Round::new(&photos, 1, None, &mut rng);
+        let original_total = round.total;
+        let first = round.next().expect("first card");
+        assert_eq!(round.remaining.len(), 2);
+        round.restore_pending(first.clone());
+        assert!(!round.is_complete());
+        assert_eq!(round.remaining.len(), 3);
+        assert_eq!(round.total, original_total);
+        assert!(round.peek_next().is_some());
     }
 
     #[test]

@@ -7,11 +7,127 @@ use eframe::egui::{
 
 use crate::deck::Round;
 use crate::theme::{
-    self, ACCENT, ACCENT_HOVER, ACCENT_PRESSED, BORDER, CARD_BACK, DANGER, GOOD, INK, MUTED,
-    MUTED_DIM, PANEL_HOVER, SURFACE, TEXT,
+    self, ACCENT, ACCENT_HOVER, ACCENT_PRESSED, BORDER, CARD, CARD_BACK, DANGER, ELEVATED, GOOD,
+    INK, MUTED, MUTED_DIM, PANEL_HOVER, SURFACE, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PRESSED,
+    TEXT,
 };
 
 const TAU: f32 = std::f32::consts::TAU;
+
+#[derive(Clone, Copy)]
+pub(crate) enum IconKind {
+    Close,
+    Fullscreen(bool),
+    Checkbox(bool),
+}
+
+/// Shared visible focus ring for custom-painted controls.
+pub(crate) fn paint_focus_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    focused: bool,
+) {
+    if focused {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            radius,
+            Stroke::new(2.0_f32, ACCENT),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+fn paint_icon(
+    painter: &egui::Painter,
+    kind: IconKind,
+    center: egui::Pos2,
+    size: f32,
+    color: Color32,
+) {
+    match kind {
+        IconKind::Close => theme::draw_close_icon(painter, center, size, color),
+        IconKind::Fullscreen(exit) => {
+            theme::draw_fullscreen_icon(painter, center, size, exit, color)
+        }
+        IconKind::Checkbox(checked) => {
+            theme::draw_checkbox_icon(painter, center, size, checked, color)
+        }
+    }
+}
+
+/// Custom-painted ghost icon (optionally with a text label) used in toolbars
+/// and modal chrome so icons stay crisp and accessible without font fallback.
+pub(crate) fn icon_ghost_button(
+    ui: &mut egui::Ui,
+    kind: IconKind,
+    label: Option<&str>,
+    active: bool,
+    accessible_label: &str,
+    size: Vec2,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered || active {
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 26)
+        } else {
+            PANEL_HOVER
+        };
+        painter.rect_filled(rect, CornerRadius::same(7), fill);
+    }
+    paint_focus_ring(painter, rect, CornerRadius::same(7), response.has_focus());
+    let color = if active {
+        ACCENT
+    } else if hovered {
+        TEXT
+    } else {
+        MUTED
+    };
+    let icon_size = 14.0;
+    if let Some(text) = label {
+        let galley =
+            painter.layout_no_wrap(text.to_owned(), theme::bold_font(theme::TYPE_UI), color);
+        let gap = 6.0;
+        let total_w = icon_size + gap + galley.size().x;
+        let start_x = rect.center().x - total_w * 0.5;
+        paint_icon(
+            painter,
+            kind,
+            pos2(start_x + icon_size * 0.5, rect.center().y),
+            icon_size,
+            color,
+        );
+        painter.galley(
+            pos2(
+                start_x + icon_size + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            color,
+        );
+    } else {
+        paint_icon(painter, kind, rect.center(), 16.0, color);
+    }
+    let role = match kind {
+        IconKind::Checkbox(checked) => {
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, accessible_label)
+            });
+            return response;
+        }
+        _ => egui::Role::Button,
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, true, accessible_label));
+    response
+}
+
+pub(crate) fn close_icon_button(ui: &mut egui::Ui) -> egui::Response {
+    icon_ghost_button(ui, IconKind::Close, None, false, "Close", vec2(28.0, 28.0))
+        .on_hover_text("Close (Esc)")
+}
 
 /// Primary coral pill CTA with smooth hover/press feedback, soft ambient glow,
 /// subtle press scale, optional keycap badge, and outer focus ring.
@@ -87,12 +203,12 @@ pub(crate) fn primary_button_with_hint(
 
     painter.rect(draw_rect, radius, bg, border, StrokeKind::Inside);
 
-    if enabled && response.has_focus() {
-        painter.rect_stroke(
-            draw_rect.expand(3.0),
+    if enabled {
+        paint_focus_ring(
+            painter,
+            draw_rect,
             CornerRadius::same(17),
-            Stroke::new(2.0_f32, ACCENT),
-            StrokeKind::Outside,
+            response.has_focus(),
         );
     }
 
@@ -132,6 +248,7 @@ pub(crate) fn primary_button_with_hint(
         painter.galley(text_pos, text_galley, fg);
     }
 
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
 
@@ -149,8 +266,8 @@ pub(crate) fn secondary_button_sized(
     ui.scope(|ui| {
         let widgets = &mut ui.style_mut().visuals.widgets;
 
-        widgets.noninteractive.weak_bg_fill = Color32::from_rgb(20, 20, 27);
-        widgets.noninteractive.bg_fill = Color32::from_rgb(20, 20, 27);
+        widgets.noninteractive.weak_bg_fill = ELEVATED;
+        widgets.noninteractive.bg_fill = ELEVATED;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
         widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED_DIM);
         widgets.noninteractive.corner_radius = radius;
@@ -162,24 +279,26 @@ pub(crate) fn secondary_button_sized(
         widgets.inactive.corner_radius = radius;
         widgets.inactive.expansion = 0.0;
 
-        widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 38, 49);
-        widgets.hovered.bg_fill = Color32::from_rgb(38, 38, 49);
+        widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+        widgets.hovered.bg_fill = SURFACE_HOVER;
         widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
         widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
         widgets.hovered.corner_radius = radius;
         widgets.hovered.expansion = 0.0;
 
-        widgets.active.weak_bg_fill = Color32::from_rgb(22, 22, 30);
-        widgets.active.bg_fill = Color32::from_rgb(22, 22, 30);
+        widgets.active.weak_bg_fill = SURFACE_ACTIVE;
+        widgets.active.bg_fill = SURFACE_ACTIVE;
         widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
         widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
         widgets.active.corner_radius = radius;
         widgets.active.expansion = 0.0;
 
-        ui.add(
+        let response = ui.add(
             egui::Button::new(RichText::new(label).font(theme::bold_font(font_size)))
                 .min_size(size),
-        )
+        );
+        paint_focus_ring(ui.painter(), response.rect, radius, response.has_focus());
+        response
     })
     .inner
 }
@@ -195,7 +314,7 @@ pub(crate) fn options_pill_button(ui: &mut egui::Ui, active: bool) -> egui::Resp
     let bg = if active {
         Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 34)
     } else if down {
-        Color32::from_rgb(22, 22, 30)
+        SURFACE_ACTIVE
     } else if hovered {
         PANEL_HOVER
     } else {
@@ -205,7 +324,7 @@ pub(crate) fn options_pill_button(ui: &mut egui::Ui, active: bool) -> egui::Resp
     let fg = if active || hovered {
         TEXT
     } else {
-        Color32::from_rgb(228, 225, 220)
+        theme::TEXT_SOFT_DIM
     };
 
     let painter = ui.painter();
@@ -216,6 +335,7 @@ pub(crate) fn options_pill_button(ui: &mut egui::Ui, active: bool) -> egui::Resp
         Stroke::new(1.0_f32, border_color),
         StrokeKind::Inside,
     );
+    paint_focus_ring(painter, rect, CornerRadius::same(9), response.has_focus());
 
     let galley = painter.layout_no_wrap("Options".to_owned(), theme::bold_font(theme::TYPE_UI), fg);
     let icon_size = 14.0;
@@ -239,6 +359,8 @@ pub(crate) fn options_pill_button(ui: &mut egui::Ui, active: bool) -> egui::Resp
     );
 
     response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, "Options"));
+    response
 }
 
 /// Subtle ghost control with soft pill hover fill (replaces tiny unframed uppercase text links).
@@ -261,17 +383,24 @@ pub(crate) fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         widgets.hovered.corner_radius = CornerRadius::same(7);
         widgets.hovered.expansion = 0.0;
 
-        widgets.active.weak_bg_fill = Color32::from_rgb(24, 24, 33);
-        widgets.active.bg_fill = Color32::from_rgb(24, 24, 33);
+        widgets.active.weak_bg_fill = SURFACE_PRESSED;
+        widgets.active.bg_fill = SURFACE_PRESSED;
         widgets.active.bg_stroke = Stroke::NONE;
         widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT);
         widgets.active.corner_radius = CornerRadius::same(7);
         widgets.active.expansion = 0.0;
 
-        ui.add(
+        let response = ui.add(
             egui::Button::new(RichText::new(label).font(theme::bold_font(theme::TYPE_UI)))
                 .min_size(vec2(0.0, 28.0)),
-        )
+        );
+        paint_focus_ring(
+            ui.painter(),
+            response.rect,
+            CornerRadius::same(7),
+            response.has_focus(),
+        );
+        response
     })
     .inner
 }
@@ -322,6 +451,19 @@ pub(crate) fn danger_button(
 }
 
 pub(crate) fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    chip_button_with_radius(ui, label, selected, CornerRadius::same(8))
+}
+
+pub(crate) fn recent_chip_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    chip_button_with_radius(ui, label, false, CornerRadius::same(99))
+}
+
+fn chip_button_with_radius(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    radius: CornerRadius,
+) -> egui::Response {
     let fill = if selected {
         Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 36)
     } else {
@@ -330,17 +472,81 @@ pub(crate) fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egu
     let stroke_color = if selected { ACCENT } else { BORDER };
     let text_color = if selected { TEXT } else { MUTED };
 
-    ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .font(theme::bold_font(theme::TYPE_BADGE))
-                .color(text_color),
-        )
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke_color))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(0.0, 30.0)),
-    )
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = fill;
+        widgets.inactive.bg_fill = fill;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, stroke_color);
+        widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text_color);
+        widgets.inactive.corner_radius = radius;
+        widgets.inactive.expansion = 0.0;
+
+        widgets.hovered.weak_bg_fill = if selected {
+            Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 52)
+        } else {
+            SURFACE_HOVER
+        };
+        widgets.hovered.bg_fill = widgets.hovered.weak_bg_fill;
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widgets.hovered.corner_radius = radius;
+        widgets.hovered.expansion = 0.0;
+
+        widgets.active.weak_bg_fill = if selected {
+            Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 66)
+        } else {
+            SURFACE_ACTIVE
+        };
+        widgets.active.bg_fill = widgets.active.weak_bg_fill;
+        widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widgets.active.corner_radius = radius;
+        widgets.active.expansion = 0.0;
+
+        let response = ui.add(
+            egui::Button::new(RichText::new(label).font(theme::bold_font(theme::TYPE_BADGE)))
+                .min_size(vec2(0.0, 30.0)),
+        );
+        paint_focus_ring(ui.painter(), response.rect, radius, response.has_focus());
+        response
+    })
+    .inner
+}
+
+/// Full-width list row with real hover/pressed surface feedback.
+pub(crate) fn row_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
+    ui.scope(|ui| {
+        let radius = CornerRadius::same(8);
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = CARD;
+        widgets.inactive.bg_fill = CARD;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widgets.inactive.corner_radius = radius;
+        widgets.inactive.expansion = 0.0;
+
+        widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+        widgets.hovered.bg_fill = SURFACE_HOVER;
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widgets.hovered.corner_radius = radius;
+        widgets.hovered.expansion = 0.0;
+
+        widgets.active.weak_bg_fill = SURFACE_ACTIVE;
+        widgets.active.bg_fill = SURFACE_ACTIVE;
+        widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widgets.active.corner_radius = radius;
+        widgets.active.expansion = 0.0;
+
+        let response = ui.add(
+            egui::Button::new(RichText::new(label).font(theme::body_font(theme::TYPE_BODY)))
+                .min_size(size),
+        );
+        paint_focus_ring(ui.painter(), response.rect, radius, response.has_focus());
+        response
+    })
+    .inner
 }
 
 /// Repeats the widest digit glyph for `digits` places, so a fixed-width slot
@@ -535,10 +741,19 @@ pub(crate) fn draw_scanning(
     found: usize,
     elapsed: f32,
     time: f32,
+    reduced_motion: bool,
 ) {
-    draw_spinner(painter, card.center() - vec2(0.0, 32.0), time);
+    draw_spinner(
+        painter,
+        card.center() - vec2(0.0, 32.0),
+        if reduced_motion { 0.0 } else { time },
+    );
 
-    let dots = ".".repeat(1 + (time * 1.1) as usize % 3);
+    let dots = if reduced_motion {
+        String::new()
+    } else {
+        ".".repeat(1 + (time * 1.1) as usize % 3)
+    };
     painter.text(
         pos2(card.center().x, card.center().y + 22.0),
         Align2::CENTER_CENTER,
@@ -563,10 +778,24 @@ pub(crate) fn draw_scanning(
     );
 }
 
-pub(crate) fn draw_loading(painter: &egui::Painter, card: egui::Rect, time: f32, is_video: bool) {
-    draw_spinner(painter, card.center() - vec2(0.0, 32.0), time);
+pub(crate) fn draw_loading(
+    painter: &egui::Painter,
+    card: egui::Rect,
+    time: f32,
+    is_video: bool,
+    reduced_motion: bool,
+) {
+    draw_spinner(
+        painter,
+        card.center() - vec2(0.0, 32.0),
+        if reduced_motion { 0.0 } else { time },
+    );
 
-    let dots = ".".repeat(1 + (time * 1.1) as usize % 3);
+    let dots = if reduced_motion {
+        String::new()
+    } else {
+        ".".repeat(1 + (time * 1.1) as usize % 3)
+    };
     let label = if is_video {
         format!("PREPARING THE VIDEO{dots}")
     } else {

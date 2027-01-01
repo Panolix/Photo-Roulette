@@ -21,6 +21,19 @@ pub const INK: Color32 = Color32::from_rgb(24, 10, 15);
 pub const GOOD: Color32 = Color32::from_rgb(190, 235, 130);
 pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
 pub const SURFACE: Color32 = Color32::from_rgb(26, 26, 35);
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(38, 38, 49);
+pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(22, 22, 30);
+pub const SURFACE_PRESSED: Color32 = Color32::from_rgb(24, 24, 33);
+pub const ELEVATED: Color32 = Color32::from_rgb(20, 20, 28);
+pub const ELEVATED_DEEP: Color32 = Color32::from_rgb(19, 19, 26);
+pub const TEXT_SOFT: Color32 = Color32::from_rgb(240, 237, 232);
+pub const TEXT_SOFT_DIM: Color32 = Color32::from_rgb(228, 225, 220);
+pub const NOTICE_INFO_BG: Color32 = Color32::from_rgb(25, 25, 34);
+pub const NOTICE_INFO_FG: Color32 = Color32::from_rgb(238, 235, 229);
+pub const NOTICE_ERROR_BG: Color32 = Color32::from_rgb(48, 23, 30);
+pub const NOTICE_ERROR_BORDER: Color32 = Color32::from_rgb(118, 49, 64);
+pub const NOTICE_ERROR_FG: Color32 = Color32::from_rgb(255, 199, 209);
+pub const OVERLAY_DARK: Color32 = Color32::from_rgb(8, 8, 12);
 
 pub fn ease_out_calm(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
@@ -64,7 +77,97 @@ pub fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, co
     painter.circle_stroke(center, size * 0.16, Stroke::new(1.5_f32, color));
 }
 
-// Unified 7-step type scale (all rendered in Space Grotesk for calm visual cohesion).
+/// Crisp vector checkbox used where a font glyph would fall back to an OS font.
+pub fn draw_checkbox_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    checked: bool,
+    color: Color32,
+) {
+    let rect = Rect::from_center_size(center, egui::vec2(size, size));
+    let stroke = Stroke::new(1.4_f32, color);
+    if checked {
+        painter.rect(
+            rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 46),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let check = vec![
+            egui::pos2(rect.left() + size * 0.22, rect.center().y),
+            egui::pos2(rect.left() + size * 0.43, rect.bottom() - size * 0.24),
+            egui::pos2(rect.right() - size * 0.20, rect.top() + size * 0.24),
+        ];
+        painter.add(egui::Shape::line(check, Stroke::new(1.6_f32, color)));
+    } else {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Four corner brackets for fullscreen; inward brackets when already fullscreen.
+pub fn draw_fullscreen_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    exit: bool,
+    color: Color32,
+) {
+    let half = size * 0.42;
+    let stroke = Stroke::new(1.5_f32, color);
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = center + egui::vec2(sx * half, sy * half);
+        let arm = if exit { half * 0.9 } else { half * 0.85 };
+        let horizontal = corner - egui::vec2(sx * arm, 0.0);
+        let vertical = corner - egui::vec2(0.0, sy * arm);
+        painter.line_segment([corner, horizontal], stroke);
+        painter.line_segment([corner, vertical], stroke);
+    }
+}
+
+pub fn draw_close_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let half = size * 0.34;
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment(
+        [
+            center + egui::vec2(-half, -half),
+            center + egui::vec2(half, half),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-half, half),
+            center + egui::vec2(half, -half),
+        ],
+        stroke,
+    );
+}
+
+pub fn draw_pause_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let bar_w = (size * 0.26).max(2.0);
+    let bar_h = size;
+    let gap = (size * 0.28).max(2.0);
+    let left = center.x - (bar_w * 2.0 + gap) * 0.5;
+    for x in [left, left + bar_w + gap] {
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(x, center.y - bar_h * 0.5),
+                egui::vec2(bar_w, bar_h),
+            ),
+            CornerRadius::same(1),
+            color,
+        );
+    }
+}
+
+// Unified 9-step type scale (all rendered in Space Grotesk for calm visual cohesion).
 pub const TYPE_DISPLAY_LG: f32 = 32.0;
 pub const TYPE_DISPLAY_MD: f32 = 26.0;
 pub const TYPE_DISPLAY_SM: f32 = 23.0;

@@ -53,16 +53,19 @@ pub fn print_help() {
          CONTROLS:\n\
          \x20   Space              Deal the next item (or step forward after going back)\n\
          \x20   Backspace          Go back to the previous item\n\
+         \x20   Left / Right       Photos: previous / next; video: seek -/+ 5 seconds\n\
          \x20   Cmd+O / Ctrl+O     Open the folder picker\n\
          \x20   Click video / P    Pause / play (replays if ended)\n\
          \x20   Drag timeline      Seek\n\
-         \x20   Left / Right       Seek 5 seconds\n\
          \x20   R                  Restart the current video\n\
          \x20   M                  Mute / unmute\n\
          \x20   F                  Toggle fullscreen\n\
          \x20   E                  Reveal the current file in your file manager\n\
          \x20   C                  Copy the current photo to the clipboard\n\
-         \x20   X                  Exclude the current item for this session\n\n\
+         \x20   X                  Exclude the current item for this session\n\
+         \x20   Z                  Undo last skip (10s window)\n\
+         \x20   ?                  Open / close the shortcuts cheat-sheet\n\
+         \x20   Esc                Close a dialog or exit fullscreen\n\n\
          Video playback needs ffmpeg. Photos work without it.",
         version = env!("CARGO_PKG_VERSION")
     );

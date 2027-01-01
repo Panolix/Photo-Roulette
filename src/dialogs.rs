@@ -9,10 +9,14 @@ use eframe::egui::{
 };
 
 use crate::settings::{MediaFilter, Settings};
-use crate::theme::{self, ACCENT, BORDER, CARD, DANGER, MUTED, MUTED_DIM, SURFACE, TEXT};
+use crate::theme::{
+    self, ACCENT, BORDER, DANGER, ELEVATED, ELEVATED_DEEP, MUTED, MUTED_DIM, NOTICE_ERROR_BG,
+    NOTICE_ERROR_BORDER, NOTICE_ERROR_FG, NOTICE_INFO_BG, NOTICE_INFO_FG, SURFACE, TEXT, TEXT_SOFT,
+};
 use crate::video;
 use crate::widgets::{
-    chip_button, danger_button, fade_color, ghost_button, primary_button, secondary_button,
+    chip_button, close_icon_button, danger_button, fade_color, ghost_button, paint_focus_ring,
+    primary_button, row_button, secondary_button,
 };
 
 #[derive(Clone, Copy)]
@@ -41,6 +45,7 @@ pub(crate) enum OptionsAction {
     SettingsChanged,
     ResetRound,
     AddFolder,
+    RescanFolder,
     RemoveFolder(PathBuf),
     OpenFolder(PathBuf),
     RevealCurrent,
@@ -64,7 +69,7 @@ pub(crate) fn draw_undo_chip(
     let text_galley = painter.layout_no_wrap(
         label,
         theme::body_font(theme::TYPE_UI),
-        fade_color(Color32::from_rgb(240, 237, 232), fade),
+        fade_color(TEXT_SOFT, fade),
     );
     let undo_text = "Z Undo".to_owned();
     let undo_galley = painter.layout_no_wrap(
@@ -111,7 +116,8 @@ pub(crate) fn draw_undo_chip(
     let response = ui
         .interact(btn_rect, Id::unique("undo-skip-btn"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Undo skip"));
+    if response.hovered() || response.has_focus() {
         painter.rect_filled(
             btn_rect,
             CornerRadius::same(99),
@@ -121,13 +127,24 @@ pub(crate) fn draw_undo_chip(
             ),
         );
     }
+    paint_focus_ring(
+        painter,
+        btn_rect,
+        CornerRadius::same(99),
+        response.has_focus(),
+    );
     painter.galley(
         btn_rect.center() - undo_galley.size() * 0.5,
         undo_galley,
         fade_color(ACCENT, fade),
     );
 
-    ui.ctx().request_repaint_after(Duration::from_millis(50));
+    if remaining_secs <= 0.45 {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    } else {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f32((remaining_secs - 0.45).max(0.01)));
+    }
     response.clicked()
 }
 
@@ -150,19 +167,11 @@ pub(crate) fn draw_notice(
 
     let fade = ((current.until - now) / 0.45).clamp(0.0, 1.0) as f32;
     let (background, border, foreground) = match current.kind {
-        NoticeKind::Info => (
-            Color32::from_rgb(25, 25, 34),
-            BORDER,
-            Color32::from_rgb(238, 235, 229),
-        ),
-        NoticeKind::Error => (
-            Color32::from_rgb(48, 23, 30),
-            Color32::from_rgb(118, 49, 64),
-            Color32::from_rgb(255, 199, 209),
-        ),
+        NoticeKind::Info => (NOTICE_INFO_BG, BORDER, NOTICE_INFO_FG),
+        NoticeKind::Error => (NOTICE_ERROR_BG, NOTICE_ERROR_BORDER, NOTICE_ERROR_FG),
     };
 
-    let font = theme::body_font(12.0);
+    let font = theme::body_font(theme::TYPE_UI);
     let galley = painter.layout_no_wrap(current.text.clone(), font, fade_color(foreground, fade));
     let size = galley.size() + vec2(24.0, 12.0);
     let rect = Rect::from_center_size(
@@ -183,7 +192,12 @@ pub(crate) fn draw_notice(
         fade_color(foreground, fade),
     );
 
-    ctx.request_repaint_after(Duration::from_millis(50));
+    let remaining = current.until - now;
+    if remaining <= 0.45 {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f64((remaining - 0.45).max(0.01)));
+    }
 }
 
 pub(crate) fn draw_drop_overlay(ctx: &egui::Context) {
@@ -197,14 +211,19 @@ pub(crate) fn draw_drop_overlay(ctx: &egui::Context) {
     painter.rect_filled(
         screen,
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(8, 8, 12, 228),
+        Color32::from_rgba_unmultiplied(
+            theme::OVERLAY_DARK.r(),
+            theme::OVERLAY_DARK.g(),
+            theme::OVERLAY_DARK.b(),
+            228,
+        ),
     );
 
     let inner = screen.shrink(26.0);
     painter.rect(
         inner,
         CornerRadius::same(24),
-        Color32::from_rgba_unmultiplied(255, 77, 109, 16),
+        Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 16),
         Stroke::new(2.0_f32, ACCENT),
         StrokeKind::Inside,
     );
@@ -231,27 +250,39 @@ pub(crate) fn draw_drop_overlay(ctx: &egui::Context) {
         theme::body_font(theme::TYPE_BADGE),
         MUTED_DIM,
     );
-
-    ctx.request_repaint();
 }
 
-pub(crate) fn draw_ffmpeg_dialog(ctx: &egui::Context) -> FfmpegDialogAction {
-    let mut action = FfmpegDialogAction::None;
+/// Shared modal chrome: dimmed click-blocking backdrop, clamped card width,
+/// title row with a vector close button, and separator.
+fn modal_shell<T>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    preferred_width: f32,
+    mut body: impl FnMut(&mut egui::Ui) -> Option<T>,
+) -> (Option<T>, bool) {
+    let mut closed = false;
     let screen = ctx.content_rect();
-    let backdrop_painter =
-        ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("ffmpeg-backdrop")));
-    backdrop_painter.rect_filled(
-        screen,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(4, 4, 8, 178),
-    );
+    let width = preferred_width.min((screen.width() - 36.0).max(260.0));
 
-    egui::Area::new(Id::unique("ffmpeg-modal-card"))
+    let backdrop = egui::Area::new(Id::unique(format!("{id}-backdrop-hit")))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), Sense::click()).1
+        })
+        .inner;
+    if backdrop.clicked() {
+        closed = true;
+    }
+
+    let mut result = None;
+    egui::Area::new(Id::unique(format!("{id}-modal-card")))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgb(20, 20, 28))
+                .fill(ELEVATED)
                 .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(CornerRadius::same(16))
                 .inner_margin(egui::Margin::same(22))
@@ -262,67 +293,83 @@ pub(crate) fn draw_ffmpeg_dialog(ctx: &egui::Context) -> FfmpegDialogAction {
                     color: Color32::from_black_alpha(150),
                 })
                 .show(ui, |ui| {
-                    ui.set_width(420.0);
-                    ui.label(
-                        RichText::new("Video playback needs FFmpeg")
-                            .font(theme::bold_font(theme::TYPE_TITLE))
-                            .color(TEXT),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Photos already work offline without it. Point Photo Roulette to your ffmpeg binary to unlock MP4, MOV, WMV, and HEIC playback.",
-                        )
-                        .font(theme::body_font(theme::TYPE_BODY))
-                        .color(MUTED),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(video::install_hint())
-                            .font(theme::body_font(theme::TYPE_UI))
-                            .color(MUTED_DIM),
-                    );
-                    ui.add_space(16.0);
-
+                    ui.set_width((width - 44.0).max(200.0));
                     ui.horizontal(|ui| {
-                        let locate = primary_button(ui, "Locate ffmpeg…", vec2(150.0, 38.0), true);
-                        if locate.clicked() {
-                            locate.surrender_focus();
-                            let picked = rfd::FileDialog::new()
-                                .set_title("Choose the ffmpeg executable")
-                                .pick_file();
-                            if let Some(path) = picked {
-                                if video::validate_ffmpeg(&path) {
-                                    action = FfmpegDialogAction::Configured(path);
-                                } else {
-                                    action = FfmpegDialogAction::Invalid;
-                                }
-                            }
-                        }
-
-                        let dl = secondary_button(ui, "Download FFmpeg ↗", vec2(148.0, 38.0));
-                        if dl.clicked() {
-                            dl.surrender_focus();
-                            ctx.open_url(egui::OpenUrl::new_tab(
-                                "https://ffmpeg.org/download.html",
-                            ));
-                        }
-
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let close_btn = ghost_button(ui, "Not now");
-                                if close_btn.clicked() {
-                                    close_btn.surrender_focus();
-                                    action = FfmpegDialogAction::Close;
-                                }
-                            },
+                        ui.label(
+                            RichText::new(title)
+                                .font(theme::bold_font(theme::TYPE_TITLE))
+                                .color(TEXT),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_icon_button(ui).clicked() {
+                                closed = true;
+                            }
+                        });
                     });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    result = body(ui);
                 });
         });
+    (result, closed)
+}
 
-    action
+pub(crate) fn draw_ffmpeg_dialog(ctx: &egui::Context) -> FfmpegDialogAction {
+    let (action, closed) = modal_shell(ctx, "ffmpeg", "Video playback needs FFmpeg", 420.0, |ui| {
+        let mut action = None;
+        ui.label(
+                RichText::new(
+                    "Photos already work offline without it. Point Photo Roulette to your ffmpeg binary to unlock MP4, MOV, WMV, and HEIC playback.",
+                )
+                .font(theme::body_font(theme::TYPE_BODY))
+                .color(MUTED),
+            );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(video::install_hint())
+                .font(theme::body_font(theme::TYPE_UI))
+                .color(MUTED_DIM),
+        );
+        ui.add_space(16.0);
+
+        ui.horizontal(|ui| {
+            let locate = primary_button(ui, "Locate ffmpeg…", vec2(150.0, 38.0), true);
+            if locate.clicked() {
+                locate.surrender_focus();
+                let picked = rfd::FileDialog::new()
+                    .set_title("Choose the ffmpeg executable")
+                    .pick_file();
+                if let Some(path) = picked {
+                    if video::validate_ffmpeg(&path) {
+                        action = Some(FfmpegDialogAction::Configured(path));
+                    } else {
+                        action = Some(FfmpegDialogAction::Invalid);
+                    }
+                }
+            }
+
+            let dl = secondary_button(ui, "Download FFmpeg ↗", vec2(148.0, 38.0));
+            if dl.clicked() {
+                dl.surrender_focus();
+                ctx.open_url(egui::OpenUrl::new_tab("https://ffmpeg.org/download.html"));
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close_btn = ghost_button(ui, "Not now");
+                if close_btn.clicked() {
+                    close_btn.surrender_focus();
+                    action = Some(FfmpegDialogAction::Close);
+                }
+            });
+        });
+        action
+    });
+    match action {
+        Some(action) => action,
+        None if closed => FfmpegDialogAction::Close,
+        None => FfmpegDialogAction::None,
+    }
 }
 
 /// Animated slide-over Options drawer anchored to the right edge with dimmed backdrop.
@@ -333,11 +380,18 @@ pub(crate) fn draw_options_drawer(
     reset_armed: &mut bool,
     settings: &mut Settings,
     active_roots: &[PathBuf],
+    recent_folders: &[PathBuf],
+    ffmpeg_available: bool,
+    reduced_motion: bool,
     has_current: bool,
     current_is_photo: bool,
     has_round: bool,
 ) -> OptionsAction {
-    let raw_t = ctx.animate_bool_with_time(Id::unique("options-drawer-open"), open, 0.26);
+    let raw_t = if reduced_motion {
+        if open { 1.0 } else { 0.0 }
+    } else {
+        ctx.animate_bool_with_time(Id::unique("options-drawer-open"), open, 0.26)
+    };
     if !open && raw_t <= 0.005 {
         *reset_armed = false;
         return OptionsAction::None;
@@ -355,7 +409,12 @@ pub(crate) fn draw_options_drawer(
     backdrop_painter.rect_filled(
         screen,
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(4, 4, 8, backdrop_alpha),
+        Color32::from_rgba_unmultiplied(
+            theme::OVERLAY_DARK.r(),
+            theme::OVERLAY_DARK.g(),
+            theme::OVERLAY_DARK.b(),
+            backdrop_alpha,
+        ),
     );
     if open {
         let backdrop_rect =
@@ -382,7 +441,7 @@ pub(crate) fn draw_options_drawer(
         .fixed_pos(drawer_pos)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgb(19, 19, 26))
+                .fill(ELEVATED_DEEP)
                 .stroke(Stroke::new(1.0_f32, BORDER))
                 .inner_margin(egui::Margin::symmetric(20, 18))
                 .shadow(egui::Shadow {
@@ -406,9 +465,7 @@ pub(crate) fn draw_options_drawer(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let close = ghost_button(ui, "✕");
-                                    if close.clicked() {
-                                        close.surrender_focus();
+                                    if close_icon_button(ui).clicked() {
                                         action = OptionsAction::Close;
                                     }
                                 },
@@ -418,254 +475,8 @@ pub(crate) fn draw_options_drawer(
                         ui.separator();
                         ui.add_space(10.0);
 
-                        // Dynamic remaining height so the divider sits flush above the pinned footer on any window height.
-                        let footer_h = if has_round { 126.0 } else { 84.0 };
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .max_height((ui.available_height() - footer_h).max(120.0))
-                            .show(ui, |ui| {
-                                // Media filter
-                                ui.label(
-                                    RichText::new("MEDIA FILTER")
-                                        .font(theme::bold_font(theme::TYPE_EYEBROW))
-                                        .color(MUTED_DIM)
-                                        .extra_letter_spacing(1.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    for filter in
-                                        [MediaFilter::All, MediaFilter::Photos, MediaFilter::Videos]
-                                    {
-                                        if chip_button(
-                                            ui,
-                                            filter.label(),
-                                            settings.media_filter == filter,
-                                        )
-                                        .clicked()
-                                            && settings.media_filter != filter
-                                        {
-                                            settings.media_filter = filter;
-                                            action = OptionsAction::FilterChanged;
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.label(
-                                    RichText::new("AUTO-DEAL TIMER")
-                                        .font(theme::bold_font(theme::TYPE_EYEBROW))
-                                        .color(MUTED_DIM)
-                                        .extra_letter_spacing(1.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    for (label, value) in [
-                                        ("Off", None),
-                                        ("5s", Some(5)),
-                                        ("10s", Some(10)),
-                                        ("15s", Some(15)),
-                                    ] {
-                                        if chip_button(ui, label, settings.auto_deal_secs == value)
-                                            .clicked()
-                                            && settings.auto_deal_secs != value
-                                        {
-                                            settings.auto_deal_secs = value;
-                                            action = OptionsAction::SettingsChanged;
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.label(
-                                    RichText::new("PLAYBACK")
-                                        .font(theme::bold_font(theme::TYPE_EYEBROW))
-                                        .color(MUTED_DIM)
-                                        .extra_letter_spacing(1.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                if ui
-                                    .checkbox(
-                                        &mut settings.dramatic_suspense,
-                                        RichText::new("Dramatic shuffle suspense")
-                                            .font(theme::body_font(12.5))
-                                            .color(TEXT),
-                                    )
-                                    .changed()
-                                {
-                                    action = OptionsAction::SettingsChanged;
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut settings.loop_videos,
-                                        RichText::new("Loop videos automatically")
-                                            .font(theme::body_font(12.5))
-                                            .color(TEXT),
-                                    )
-                                    .changed()
-                                {
-                                    action = OptionsAction::SettingsChanged;
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut settings.resume_round,
-                                        RichText::new("Resume unfinished round on relaunch")
-                                            .font(theme::body_font(12.5))
-                                            .color(TEXT),
-                                    )
-                                    .changed()
-                                {
-                                    action = OptionsAction::SettingsChanged;
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut settings.show_subfolder,
-                                        RichText::new("Show subfolder badge on media")
-                                            .font(theme::body_font(12.5))
-                                            .color(TEXT),
-                                    )
-                                    .changed()
-                                {
-                                    action = OptionsAction::SettingsChanged;
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut settings.ambient_glow,
-                                        RichText::new("Ambient edge glow")
-                                            .font(theme::body_font(12.5))
-                                            .color(TEXT),
-                                    )
-                                    .changed()
-                                {
-                                    action = OptionsAction::SettingsChanged;
-                                }
-
-                                if has_current {
-                                    ui.add_space(14.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new("CURRENT ITEM")
-                                            .font(theme::bold_font(10.5))
-                                            .color(MUTED_DIM)
-                                            .extra_letter_spacing(1.0),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if chip_button(ui, "Reveal (E)", false).clicked() {
-                                            action = OptionsAction::RevealCurrent;
-                                        }
-                                        if current_is_photo
-                                            && chip_button(ui, "Copy photo (C)", false).clicked()
-                                        {
-                                            action = OptionsAction::CopyPhoto;
-                                        }
-                                        if chip_button(ui, "Skip for session (X)", false).clicked()
-                                        {
-                                            action = OptionsAction::ExcludeCurrent;
-                                        }
-                                    });
-                                }
-
-                                let existing_recent: Vec<PathBuf> = settings
-                                    .recent_folders
-                                    .iter()
-                                    .filter(|path| path.is_dir())
-                                    .cloned()
-                                    .collect();
-                                if !existing_recent.is_empty() {
-                                    ui.add_space(14.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new("RECENT FOLDERS")
-                                            .font(theme::bold_font(10.5))
-                                            .color(MUTED_DIM)
-                                            .extra_letter_spacing(1.0),
-                                    );
-                                    ui.add_space(4.0);
-                                    for folder in existing_recent.iter().take(5) {
-                                        let display = folder
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .map(|name| theme::truncate_middle(name, 34))
-                                            .unwrap_or_else(|| folder.display().to_string());
-                                        let resp = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(display)
-                                                        .font(theme::body_font(12.5))
-                                                        .color(TEXT),
-                                                )
-                                                .fill(CARD)
-                                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                                .corner_radius(CornerRadius::same(8))
-                                                .min_size(vec2(ui.available_width(), 32.0)),
-                                            )
-                                            .on_hover_text(folder.display().to_string());
-                                        if resp.clicked() {
-                                            action = OptionsAction::OpenFolder(folder.clone());
-                                        }
-                                    }
-                                }
-
-                                if active_roots.len() > 1 {
-                                    ui.add_space(14.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "ACTIVE MIX ({} FOLDERS)",
-                                            active_roots.len()
-                                        ))
-                                        .font(theme::bold_font(10.5))
-                                        .color(MUTED_DIM)
-                                        .extra_letter_spacing(1.0),
-                                    );
-                                    ui.add_space(4.0);
-                                    for folder in active_roots {
-                                        let display = folder
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .map(|name| theme::truncate_middle(name, 26))
-                                            .unwrap_or_else(|| folder.display().to_string());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(display)
-                                                    .font(theme::body_font(12.0))
-                                                    .color(TEXT),
-                                            )
-                                            .on_hover_text(folder.display().to_string());
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ghost_button(ui, "✕")
-                                                        .on_hover_text("Remove folder from mix")
-                                                        .clicked()
-                                                    {
-                                                        action = OptionsAction::RemoveFolder(
-                                                            folder.clone(),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                }
-
-                                ui.add_space(12.0);
-                                let add_btn = secondary_button(
-                                    ui,
-                                    "+ Add folder to mix…",
-                                    vec2(ui.available_width(), 34.0),
-                                );
-                                if add_btn.clicked() {
-                                    add_btn.surrender_focus();
-                                    action = OptionsAction::AddFolder;
-                                }
-                            });
-
-                        // Pinned footer
+                        // Footer is laid out bottom-up first so the ScrollArea gets
+                        // the exact remaining height on any window size or DPI.
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             ui.horizontal(|ui| {
@@ -674,21 +485,21 @@ pub(crate) fn draw_options_drawer(
                                         "Photo Roulette v{}",
                                         env!("CARGO_PKG_VERSION")
                                     ))
-                                    .font(theme::body_font(11.0))
+                                    .font(theme::body_font(theme::TYPE_BADGE))
                                     .color(MUTED_DIM),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let ffmpeg_status = if video::is_available() {
+                                        let ffmpeg_status = if ffmpeg_available {
                                             "FFmpeg ready"
                                         } else {
                                             "FFmpeg missing"
                                         };
                                         ui.label(
                                             RichText::new(ffmpeg_status)
-                                                .font(theme::body_font(11.0))
-                                                .color(if video::is_available() {
+                                                .font(theme::body_font(theme::TYPE_BADGE))
+                                                .color(if ffmpeg_available {
                                                     theme::GOOD
                                                 } else {
                                                     DANGER
@@ -739,6 +550,296 @@ pub(crate) fn draw_options_drawer(
                             });
 
                             ui.separator();
+
+                            let scroll_h = ui.available_height().max(100.0);
+                            let scroll_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                vec2(scroll_w, scroll_h),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // Media filter
+                                            ui.label(
+                                                RichText::new("MEDIA FILTER")
+                                                    .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                    .color(MUTED_DIM)
+                                                    .extra_letter_spacing(1.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                for filter in [
+                                                    MediaFilter::All,
+                                                    MediaFilter::Photos,
+                                                    MediaFilter::Videos,
+                                                ] {
+                                                    let chip = chip_button(
+                                                        ui,
+                                                        filter.label(),
+                                                        settings.media_filter == filter,
+                                                    );
+                                                    if chip.clicked()
+                                                        && settings.media_filter != filter
+                                                    {
+                                                        chip.surrender_focus();
+                                                        settings.media_filter = filter;
+                                                        action = OptionsAction::FilterChanged;
+                                                    }
+                                                }
+                                            });
+
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("AUTO-DEAL TIMER")
+                                                    .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                    .color(MUTED_DIM)
+                                                    .extra_letter_spacing(1.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                for (label, value) in [
+                                                    ("Off", None),
+                                                    ("5s", Some(5)),
+                                                    ("10s", Some(10)),
+                                                    ("15s", Some(15)),
+                                                ] {
+                                                    let chip = chip_button(
+                                                        ui,
+                                                        label,
+                                                        settings.auto_deal_secs == value,
+                                                    );
+                                                    if chip.clicked()
+                                                        && settings.auto_deal_secs != value
+                                                    {
+                                                        chip.surrender_focus();
+                                                        settings.auto_deal_secs = value;
+                                                        action = OptionsAction::SettingsChanged;
+                                                    }
+                                                }
+                                            });
+
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("PLAYBACK")
+                                                    .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                    .color(MUTED_DIM)
+                                                    .extra_letter_spacing(1.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            let mut changed = false;
+                                            for (value, label) in [
+                                                (
+                                                    &mut settings.dramatic_suspense,
+                                                    "Dramatic shuffle suspense",
+                                                ),
+                                                (
+                                                    &mut settings.loop_videos,
+                                                    "Loop videos automatically",
+                                                ),
+                                                (
+                                                    &mut settings.resume_round,
+                                                    "Resume unfinished round on relaunch",
+                                                ),
+                                                (
+                                                    &mut settings.show_subfolder,
+                                                    "Show subfolder badge on media",
+                                                ),
+                                                (&mut settings.ambient_glow, "Ambient edge glow"),
+                                                (
+                                                    &mut settings.reduce_motion,
+                                                    "Reduce motion (skip fades & spinners)",
+                                                ),
+                                            ] {
+                                                if ui
+                                                    .checkbox(
+                                                        value,
+                                                        RichText::new(label)
+                                                            .font(theme::body_font(
+                                                                theme::TYPE_BODY,
+                                                            ))
+                                                            .color(TEXT),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                            if changed {
+                                                action = OptionsAction::SettingsChanged;
+                                            }
+
+                                            if has_current {
+                                                ui.add_space(14.0);
+                                                ui.separator();
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("CURRENT ITEM")
+                                                        .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                        .color(MUTED_DIM)
+                                                        .extra_letter_spacing(1.0),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let reveal =
+                                                        chip_button(ui, "Reveal (E)", false);
+                                                    if reveal.clicked() {
+                                                        reveal.surrender_focus();
+                                                        action = OptionsAction::RevealCurrent;
+                                                    }
+                                                    if current_is_photo {
+                                                        let copy = chip_button(
+                                                            ui,
+                                                            "Copy photo (C)",
+                                                            false,
+                                                        );
+                                                        if copy.clicked() {
+                                                            copy.surrender_focus();
+                                                            action = OptionsAction::CopyPhoto;
+                                                        }
+                                                    }
+                                                    let skip = chip_button(
+                                                        ui,
+                                                        "Skip for session (X)",
+                                                        false,
+                                                    );
+                                                    if skip.clicked() {
+                                                        skip.surrender_focus();
+                                                        action = OptionsAction::ExcludeCurrent;
+                                                    }
+                                                });
+                                            }
+
+                                            if !recent_folders.is_empty() {
+                                                ui.add_space(14.0);
+                                                ui.separator();
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("RECENT FOLDERS")
+                                                        .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                        .color(MUTED_DIM)
+                                                        .extra_letter_spacing(1.0),
+                                                );
+                                                ui.add_space(4.0);
+                                                for folder in recent_folders.iter().take(5) {
+                                                    let display = folder
+                                                        .file_name()
+                                                        .and_then(|name| name.to_str())
+                                                        .map(|name| {
+                                                            theme::truncate_middle(name, 34)
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            crate::platform::display_path(folder)
+                                                        });
+                                                    let resp = row_button(
+                                                        ui,
+                                                        &display,
+                                                        vec2(ui.available_width(), 32.0),
+                                                    )
+                                                    .on_hover_text(crate::platform::display_path(
+                                                        folder,
+                                                    ));
+                                                    if resp.clicked() {
+                                                        resp.surrender_focus();
+                                                        action = OptionsAction::OpenFolder(
+                                                            folder.clone(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+
+                                            let has_file_root = active_roots.iter().any(|path| {
+                                                crate::loader::is_image_file(path)
+                                                    || crate::loader::is_video_file(path)
+                                            });
+                                            if active_roots.len() > 1 || has_file_root {
+                                                ui.add_space(14.0);
+                                                ui.separator();
+                                                ui.add_space(10.0);
+                                                let unit = if has_file_root {
+                                                    "SOURCES"
+                                                } else {
+                                                    "FOLDERS"
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "ACTIVE MIX ({} {unit})",
+                                                        active_roots.len()
+                                                    ))
+                                                    .font(theme::bold_font(theme::TYPE_EYEBROW))
+                                                    .color(MUTED_DIM)
+                                                    .extra_letter_spacing(1.0),
+                                                );
+                                                ui.add_space(4.0);
+                                                for folder in active_roots {
+                                                    let display = folder
+                                                        .file_name()
+                                                        .and_then(|name| name.to_str())
+                                                        .map(|name| {
+                                                            theme::truncate_middle(name, 26)
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            crate::platform::display_path(folder)
+                                                        });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(display)
+                                                                .font(theme::body_font(
+                                                                    theme::TYPE_UI,
+                                                                ))
+                                                                .color(TEXT),
+                                                        )
+                                                        .on_hover_text(
+                                                            crate::platform::display_path(folder),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let remove = close_icon_button(ui)
+                                                                    .on_hover_text(
+                                                                        "Remove from mix",
+                                                                    );
+                                                                if remove.clicked() {
+                                                                    remove.surrender_focus();
+                                                                    action =
+                                                                        OptionsAction::RemoveFolder(
+                                                                            folder.clone(),
+                                                                        );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            }
+
+                                            ui.add_space(12.0);
+                                            if !active_roots.is_empty() {
+                                                let rescan = secondary_button(
+                                                    ui,
+                                                    "Rescan folder",
+                                                    vec2(ui.available_width(), 34.0),
+                                                );
+                                                if rescan.clicked() {
+                                                    rescan.surrender_focus();
+                                                    action = OptionsAction::RescanFolder;
+                                                }
+                                                ui.add_space(6.0);
+                                            }
+                                            let add_btn = secondary_button(
+                                                ui,
+                                                "+ Add folder to mix…",
+                                                vec2(ui.available_width(), 34.0),
+                                            );
+                                            if add_btn.clicked() {
+                                                add_btn.surrender_focus();
+                                                action = OptionsAction::AddFolder;
+                                            }
+                                        });
+                                },
+                            );
                         });
                     });
                 });
@@ -750,77 +851,34 @@ pub(crate) fn draw_options_drawer(
 /// Clean keyboard & mouse shortcut reference modal opened via `?` or Options.
 /// Returns `true` if the user closed it.
 pub(crate) fn draw_shortcuts_dialog(ctx: &egui::Context) -> bool {
-    let mut close = false;
-    let screen = ctx.content_rect();
-    let backdrop_painter = ctx.layer_painter(LayerId::new(
-        Order::Middle,
-        Id::unique("shortcuts-backdrop"),
-    ));
-    backdrop_painter.rect_filled(
-        screen,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(4, 4, 8, 178),
-    );
-    let bg_hit = egui::Area::new(Id::unique("shortcuts-backdrop-hit"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click()).1
-        })
-        .inner;
-    if bg_hit.clicked() {
-        close = true;
-    }
-
-    egui::Area::new(Id::unique("shortcuts-modal-card"))
-        .order(Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(20, 20, 28))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::same(22))
-                .shadow(egui::Shadow {
-                    offset: [0, 14],
-                    blur: 36,
-                    spread: 0,
-                    color: Color32::from_black_alpha(150),
-                })
+    let (_, closed) = modal_shell(
+        ctx,
+        "shortcuts",
+        "Keyboard & mouse shortcuts",
+        430.0,
+        |ui| {
+            let rows = [
+                ("Space / →", "Deal next (or step forward after going back)"),
+                ("Backspace", "Previous item"),
+                ("← / → (photos)", "Previous / next item"),
+                ("← / → (video)", "Seek −5s / +5s"),
+                ("P / Click video", "Pause or play video / animated GIF"),
+                ("R", "Restart current video"),
+                ("M", "Mute / unmute audio"),
+                ("F / Double-click", "Toggle full screen (auto-hides chrome)"),
+                ("E", "Reveal current file in folder"),
+                ("C", "Copy current photo to clipboard"),
+                ("X", "Skip current item for this session"),
+                ("Z", "Undo last skip (10s window)"),
+                ("Ctrl/Cmd + O", "Open folder picker"),
+                ("?", "Open / close this cheat-sheet"),
+                ("Esc", "Close active drawer/dialog, or exit fullscreen"),
+            ];
+            let max_grid_height = (ctx.content_rect().height() - 250.0).max(150.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_grid_height)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width(430.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Keyboard & mouse shortcuts")
-                                .font(theme::bold_font(theme::TYPE_TITLE))
-                                .color(TEXT),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ghost_button(ui, "✕").clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    let rows = [
-                        ("Space / →", "Deal next (or step forward on photos)"),
-                        ("Backspace / ←", "Previous item (or seek −5s on video)"),
-                        ("→ (on video)", "Seek forward +5s"),
-                        ("P / Click video", "Pause or play video / animated GIF"),
-                        ("R", "Restart current video"),
-                        ("M", "Mute / unmute audio"),
-                        ("F / Double-click", "Toggle full screen (auto-hides chrome)"),
-                        ("E", "Reveal current file in folder"),
-                        ("C", "Copy current photo to clipboard"),
-                        ("X", "Skip current item for this session"),
-                        ("Z", "Undo last skip (10s window)"),
-                        ("Ctrl/Cmd + O", "Open folder picker"),
-                        ("?", "Open / close this cheat-sheet"),
-                        ("Esc", "Close active drawer or dialog"),
-                    ];
                     egui::Grid::new("shortcuts-grid")
                         .num_columns(2)
                         .spacing([18.0, 6.0])
@@ -834,29 +892,31 @@ pub(crate) fn draw_shortcuts_dialog(ctx: &egui::Context) -> bool {
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(keys)
-                                                .font(theme::bold_font(11.0))
+                                                .font(theme::bold_font(theme::TYPE_BADGE))
                                                 .color(ACCENT),
                                         );
                                     });
                                 ui.label(
                                     RichText::new(desc)
-                                        .font(theme::body_font(12.0))
+                                        .font(theme::body_font(theme::TYPE_UI))
                                         .color(MUTED),
                                 );
                                 ui.end_row();
                             }
                         });
-
-                    ui.add_space(14.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let done = primary_button(ui, "Got it", vec2(96.0, 34.0), true);
-                        if done.clicked() {
-                            done.surrender_focus();
-                            close = true;
-                        }
-                    });
                 });
-        });
 
-    close
+            ui.add_space(14.0);
+            let mut got_it = None;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let done = primary_button(ui, "Got it", vec2(96.0, 34.0), true);
+                if done.clicked() {
+                    done.surrender_focus();
+                    got_it = Some(());
+                }
+            });
+            got_it
+        },
+    );
+    closed
 }

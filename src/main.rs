@@ -20,7 +20,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    self, Align, Align2, CornerRadius, Layout, Margin, RichText, Sense, Stroke, StrokeKind, pos2,
+    vec2,
 };
 
 use cli::CliAction;
@@ -33,10 +34,10 @@ use player::{
     PendingVideo, VideoAction, draw_photo, draw_video,
 };
 use settings::{MediaFilter, SavedRound, Settings};
-use theme::{ACCENT, BG, BORDER, CARD, CARD_BACK, GOOD, MUTED, PANEL_HOVER, SURFACE, TEXT};
+use theme::{ACCENT, BG, BORDER, CARD, GOOD, MUTED, TEXT};
 use widgets::{
-    display_name, draw_empty, draw_loading, draw_scanning, ghost_button, options_pill_button,
-    primary_button_with_hint, secondary_button,
+    IconKind, display_name, draw_empty, draw_loading, draw_scanning, icon_ghost_button,
+    options_pill_button, primary_button_with_hint, recent_chip_button, secondary_button,
 };
 
 /// A little bit of suspense is half the fun.
@@ -108,6 +109,7 @@ struct PhotoRoulette {
     scan: Option<ScanState>,
     last_roots: Vec<PathBuf>,
     show_ffmpeg_dialog: bool,
+    pending_ffmpeg_roots: Option<Vec<PathBuf>>,
     show_options_dialog: bool,
     show_shortcuts_dialog: bool,
     reset_round_armed: bool,
@@ -120,6 +122,13 @@ struct PhotoRoulette {
     geometry_dirty: bool,
     last_geometry_save: Instant,
     smoke_test: Option<SmokeTest>,
+    ffmpeg_available: bool,
+    existing_recent_folders: Vec<PathBuf>,
+    copy_tx: Sender<Result<LoadedPhoto, String>>,
+    copy_rx: Receiver<Result<LoadedPhoto, String>>,
+    copying_photo: bool,
+    deal_after_failure: bool,
+    chrome_block_rects: Vec<egui::Rect>,
 }
 
 impl PhotoRoulette {
@@ -151,6 +160,14 @@ impl PhotoRoulette {
         if let Some(ffmpeg) = settings.ffmpeg_path.as_ref().filter(|path| path.is_file()) {
             video::set_custom_ffmpeg(Some(ffmpeg.clone()));
         }
+        let ffmpeg_available = video::is_available();
+        let existing_recent_folders: Vec<PathBuf> = settings
+            .recent_folders
+            .iter()
+            .filter(|path| path.is_dir())
+            .take(5)
+            .cloned()
+            .collect();
         let last_volume = if settings.volume > 0.01 {
             settings.volume
         } else {
@@ -188,6 +205,7 @@ impl PhotoRoulette {
 
         let (tx, rx) = channel();
         let (preload_tx, preload_rx) = channel();
+        let (copy_tx, copy_rx) = channel();
         let mut app = Self {
             all_library: Vec::new(),
             excluded_paths: HashSet::new(),
@@ -212,6 +230,7 @@ impl PhotoRoulette {
             scan: None,
             last_roots: Vec::new(),
             show_ffmpeg_dialog: false,
+            pending_ffmpeg_roots: None,
             show_options_dialog: false,
             show_shortcuts_dialog: false,
             reset_round_armed: false,
@@ -224,6 +243,13 @@ impl PhotoRoulette {
             geometry_dirty: false,
             last_geometry_save: Instant::now(),
             smoke_test,
+            ffmpeg_available,
+            existing_recent_folders,
+            copy_tx,
+            copy_rx,
+            copying_photo: false,
+            deal_after_failure: false,
+            chrome_block_rects: Vec::new(),
         };
 
         if !startup_roots.is_empty() {
@@ -279,9 +305,19 @@ impl PhotoRoulette {
         };
         let folders = self.last_roots.clone();
         self.flush_round_elapsed();
-        let Some(round) = self.round.clone() else {
+        let Some(mut round) = self.round.clone() else {
             return;
         };
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.intent.counts_as_dealt) {
+            round.restore_pending(pending.path.clone());
+        }
+        if let Some(pending) = self
+            .pending_video
+            .as_ref()
+            .filter(|p| p.intent.counts_as_dealt)
+        {
+            round.restore_pending(pending.path.clone());
+        }
         if round.is_complete() {
             SavedRound::clear();
             return;
@@ -296,7 +332,31 @@ impl PhotoRoulette {
         saved.save();
     }
 
+    fn refresh_recent_folders(&mut self) {
+        self.existing_recent_folders = self
+            .settings
+            .recent_folders
+            .iter()
+            .filter(|path| path.is_dir())
+            .take(5)
+            .cloned()
+            .collect();
+    }
+
     fn start_scan(&mut self, roots: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut roots: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
+            .collect();
+        let mut seen_roots = Vec::new();
+        roots.retain(|root| {
+            if seen_roots.contains(root) {
+                false
+            } else {
+                seen_roots.push(root.clone());
+                true
+            }
+        });
         if roots.is_empty() {
             return;
         }
@@ -304,6 +364,9 @@ impl PhotoRoulette {
         if let Some(scan) = self.scan.take() {
             scan.cancel.store(true, Ordering::Relaxed);
         }
+        self.pending_ffmpeg_roots = None;
+        self.deal_after_failure = false;
+        self.last_skipped = None;
         if let Some(video) = self.current_video.as_mut() {
             video.pause();
         }
@@ -391,7 +454,7 @@ impl PhotoRoulette {
     }
 
     fn filtered_media(&self, source: &[PathBuf]) -> Vec<PathBuf> {
-        let ffmpeg_ok = video::is_available();
+        let ffmpeg_ok = self.ffmpeg_available;
         source
             .iter()
             .filter(|path| !self.excluded_paths.contains(*path))
@@ -418,7 +481,7 @@ impl PhotoRoulette {
     ) {
         let mut all = library.media;
         let had_videos = all.iter().any(|path| loader::is_video_file(path));
-        let skipped_videos = if video::is_available() {
+        let skipped_videos = if self.ffmpeg_available {
             0
         } else {
             let before = all.len();
@@ -437,11 +500,13 @@ impl PhotoRoulette {
                 },
             );
             if had_videos && skipped_videos > 0 {
+                self.pending_ffmpeg_roots = Some(roots.clone());
                 self.show_ffmpeg_dialog = true;
             }
             return;
         }
 
+        self.pending_ffmpeg_roots = None;
         self.last_roots = roots;
         self.all_library = all;
         self.excluded_paths.clear();
@@ -468,14 +533,17 @@ impl PhotoRoulette {
         self.round = None;
         self.round_started_at = None;
         self.history.clear();
+        self.last_skipped = None;
         self.auto_deal_deadline = None;
 
         let mut resumed = false;
+        let mut current_folders = self.last_roots.clone();
+        current_folders.sort();
         if self.smoke_test.is_none()
             && self.settings.resume_round
             && !self.last_roots.is_empty()
             && let Some(saved) = SavedRound::load()
-            && saved.resolved_folders() == self.last_roots
+            && saved.resolved_folders() == current_folders
             && saved.media_filter == self.settings.media_filter
             && let Some(restored) = saved.round.sanitized_for_library(&self.library)
         {
@@ -525,7 +593,7 @@ impl PhotoRoulette {
             message.push_str(" Videos need ffmpeg.");
             self.show_ffmpeg_dialog = true;
         }
-        if library.skipped_transcoded > 0 && !video::is_available() {
+        if library.skipped_transcoded > 0 && !self.ffmpeg_available {
             message.push_str(" HEIC/AVIF needs ffmpeg on this platform.");
             self.show_ffmpeg_dialog = true;
         }
@@ -539,6 +607,7 @@ impl PhotoRoulette {
                 self.settings.last_folder = Some(first);
             }
             self.settings.save();
+            self.refresh_recent_folders();
         }
 
         ctx.request_repaint();
@@ -573,6 +642,7 @@ impl PhotoRoulette {
         self.history.clear();
         self.auto_deal_deadline = None;
         self.round = None;
+        self.last_skipped = None;
         self.clear_preload();
         self.start_round();
         SavedRound::clear();
@@ -603,6 +673,7 @@ impl PhotoRoulette {
             .pick_folder();
 
         if let Some(folder) = picked {
+            let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
             let mut roots = self.last_roots.clone();
             if !roots.contains(&folder) {
                 roots.push(folder);
@@ -749,6 +820,11 @@ impl PhotoRoulette {
     }
 
     fn deal(&mut self, ctx: &egui::Context) {
+        self.last_skipped = None;
+        self.deal_next(ctx);
+    }
+
+    fn deal_next(&mut self, ctx: &egui::Context) {
         if self.scan.is_some() || self.pending.is_some() || self.pending_video.is_some() {
             return;
         }
@@ -795,6 +871,7 @@ impl PhotoRoulette {
         let Some((pos, path)) = self.history.previous() else {
             return;
         };
+        self.last_skipped = None;
         let intent = LoadIntent {
             counts_as_dealt: false,
             record_history: false,
@@ -804,10 +881,20 @@ impl PhotoRoulette {
     }
 
     fn exclude_current(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some()
+            || self
+                .pending_video
+                .as_ref()
+                .is_some_and(|pending| pending.intent.counts_as_dealt)
+        {
+            return;
+        }
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
         let name = display_name(&path);
+        self.flush_round_elapsed();
+        let was_stepped_back = self.history.next().is_some();
         self.last_skipped = Some(LastSkipped {
             path: path.clone(),
             name: name.clone(),
@@ -845,9 +932,17 @@ impl PhotoRoulette {
                 NoticeKind::Info,
                 format!("Skipped {name}. Deck is now empty."),
             );
+        } else if was_stepped_back && let Some((pos, next)) = self.history.current() {
+            self.persist_session();
+            let intent = LoadIntent {
+                counts_as_dealt: false,
+                record_history: false,
+                history_pos: Some(pos),
+            };
+            self.load_path(next, intent, 0.0, ctx);
         } else {
             self.persist_session();
-            self.deal(ctx);
+            self.deal_next(ctx);
         }
         ctx.request_repaint();
     }
@@ -902,26 +997,77 @@ impl PhotoRoulette {
             return;
         };
 
-        let image = photo
-            .current_frame_image()
-            .map(Ok)
-            .unwrap_or_else(|| loader::load_photo(&photo.path).map(|loaded| loaded.image));
-        match image {
-            Ok(color_image) => {
-                ctx.copy_image(color_image);
-                self.notify(
-                    ctx,
-                    NoticeKind::Info,
-                    "Copied photo to clipboard.".to_owned(),
-                );
-            }
+        if let Some(color_image) = photo.current_frame_image() {
+            ctx.copy_image(color_image);
+            self.notify(
+                ctx,
+                NoticeKind::Info,
+                "Copied photo to clipboard.".to_owned(),
+            );
+            return;
+        }
+        if self.copying_photo {
+            self.notify(
+                ctx,
+                NoticeKind::Info,
+                "Still copying the last photo…".to_owned(),
+            );
+            return;
+        }
+
+        let path = photo.path.clone();
+        let tx = self.copy_tx.clone();
+        let wake_ctx = ctx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("photo-copy".to_owned())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| loader::load_photo(&path))
+                    .unwrap_or_else(|_| Err("the image decoder panicked".to_owned()));
+                let _ = tx.send(result);
+                wake_ctx.request_repaint();
+            });
+        match spawn {
+            Ok(_) => self.copying_photo = true,
             Err(error) => {
                 self.notify(
                     ctx,
                     NoticeKind::Error,
-                    format!("Couldn't copy photo: {error}"),
+                    format!("Couldn't start the photo copy: {error}"),
                 );
             }
+        }
+    }
+
+    fn poll_copy(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.copy_rx.try_recv() {
+            self.copying_photo = false;
+            match result {
+                Ok(loaded) => {
+                    ctx.copy_image(loaded.image.as_ref().clone());
+                    self.notify(
+                        ctx,
+                        NoticeKind::Info,
+                        "Copied photo to clipboard.".to_owned(),
+                    );
+                }
+                Err(error) => {
+                    self.notify(
+                        ctx,
+                        NoticeKind::Error,
+                        format!("Couldn't copy photo: {error}"),
+                    );
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn restore_previous_media(&mut self, was_playing: bool) {
+        if was_playing
+            && let Some(video) = self.current_video.as_mut()
+            && video.is_paused()
+        {
+            video.toggle_pause();
         }
     }
 
@@ -932,14 +1078,23 @@ impl PhotoRoulette {
         start_offset: f64,
         ctx: &egui::Context,
     ) {
-        self.current = None;
-        self.current_video = None;
         self.auto_deal_deadline = None;
+        let previous_playing = self
+            .current_video
+            .as_ref()
+            .is_some_and(|video| !video.is_paused() && !video.ended);
+        if previous_playing && let Some(video) = self.current_video.as_mut() {
+            video.pause();
+        }
 
         if loader::is_video_file(&path) {
             match PendingVideo::start(path.clone(), intent, start_offset, None, None) {
-                Ok(pending) => self.pending_video = Some(pending),
+                Ok(mut pending) => {
+                    pending.previous_playing = previous_playing;
+                    self.pending_video = Some(pending);
+                }
                 Err(error) => {
+                    self.restore_previous_media(previous_playing);
                     if intent.counts_as_dealt {
                         self.handle_media_failure(path, error, ctx);
                     } else {
@@ -969,6 +1124,7 @@ impl PhotoRoulette {
                 started: Instant::now(),
                 result: preloaded_result,
                 intent,
+                previous_playing,
             });
 
             if needs_spawn {
@@ -989,6 +1145,7 @@ impl PhotoRoulette {
 
                 if let Err(error) = spawn_result {
                     self.pending = None;
+                    self.restore_previous_media(previous_playing);
                     if intent.counts_as_dealt {
                         self.handle_media_failure(
                             path,
@@ -1013,6 +1170,7 @@ impl PhotoRoulette {
     fn handle_media_failure(&mut self, path: PathBuf, error: String, ctx: &egui::Context) {
         eprintln!("Photo Roulette: could not open {}: {error}", path.display());
 
+        self.last_skipped = None;
         self.all_library.retain(|media| media != &path);
         self.library.retain(|media| media != &path);
         self.history.remove(&path);
@@ -1025,6 +1183,7 @@ impl PhotoRoulette {
             self.round_started_at = None;
             self.history.clear();
             SavedRound::clear();
+            self.deal_after_failure = false;
             self.notify(
                 ctx,
                 NoticeKind::Error,
@@ -1038,6 +1197,9 @@ impl PhotoRoulette {
                 NoticeKind::Error,
                 format!("Couldn't open {}. Skipped it.", display_name(&path)),
             );
+            if self.current.is_none() && self.current_video.is_none() {
+                self.deal_after_failure = true;
+            }
         }
 
         ctx.request_repaint();
@@ -1066,12 +1228,13 @@ impl PhotoRoulette {
         let pending = self.pending.take().expect("pending load was just checked");
         let result = pending.result.expect("load result was just checked");
         let intent = pending.intent;
+        let previous_playing = pending.previous_playing;
 
         match result {
             Ok(loaded) => {
                 let texture = ctx.load_texture(
                     format!("photo:{}", pending.path.display()),
-                    loaded.image,
+                    Arc::clone(&loaded.image),
                     egui::TextureOptions::LINEAR
                         .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 );
@@ -1084,6 +1247,7 @@ impl PhotoRoulette {
                     animation,
                     ambient_color: loaded.ambient_color,
                 });
+                self.current_video = None;
                 self.apply_load_intent(&pending.path, false, intent);
                 self.last_shown = Some(pending.path);
                 self.reset_auto_deal();
@@ -1092,6 +1256,7 @@ impl PhotoRoulette {
                 ctx.request_repaint();
             }
             Err(error) => {
+                self.restore_previous_media(previous_playing);
                 if intent.counts_as_dealt {
                     self.handle_media_failure(pending.path, error, ctx);
                 } else {
@@ -1170,7 +1335,9 @@ impl PhotoRoulette {
             .take()
             .expect("pending video was just checked");
         let intent = pending.intent;
+        let previous_playing = pending.previous_playing;
         if let Some(error) = pending.error.take() {
+            self.restore_previous_media(previous_playing);
             if intent.counts_as_dealt {
                 self.handle_media_failure(pending.path.clone(), error, ctx);
             } else {
@@ -1192,6 +1359,7 @@ impl PhotoRoulette {
             pending.first_frame.take(),
             pending.rx.take(),
         ) else {
+            self.restore_previous_media(previous_playing);
             if intent.counts_as_dealt {
                 self.handle_media_failure(
                     pending.path.clone(),
@@ -1211,6 +1379,10 @@ impl PhotoRoulette {
             return;
         };
 
+        let same_video = self
+            .current_video
+            .as_ref()
+            .is_some_and(|video| video.path == pending.path);
         let texture = ctx.load_texture(
             format!("video:{}", pending.path.display()),
             first_frame,
@@ -1225,6 +1397,7 @@ impl PhotoRoulette {
         // Prevent PendingVideo::drop from cancelling the stream we just promoted.
         pending.cancel = Arc::new(AtomicBool::new(false));
 
+        self.current = None;
         self.current_video = Some(CurrentVideo {
             texture,
             path: pending.path.clone(),
@@ -1232,7 +1405,9 @@ impl PhotoRoulette {
             rx,
             cancel,
             started_at: now,
+            revealed_at: if same_video { None } else { Some(now) },
             next_frame_due: now + Duration::from_secs_f64(1.0 / 30.0),
+            drop_frames: 0,
             base_offset: pending.start_offset,
             ended: pending.ended,
             paused_at: None,
@@ -1265,7 +1440,11 @@ impl PhotoRoulette {
         };
 
         match PendingVideo::start(path, LoadIntent::default(), 0.0, audio_cache, duration) {
-            Ok(pending) => {
+            Ok(mut pending) => {
+                pending.previous_playing = self
+                    .current_video
+                    .as_ref()
+                    .is_some_and(|video| !video.is_paused() && !video.ended);
                 if let Some(video) = self.current_video.as_mut() {
                     video.cancel_scrub();
                     video.pause();
@@ -1311,7 +1490,11 @@ impl PhotoRoulette {
         self.pending_video = None;
 
         match PendingVideo::start(path, LoadIntent::default(), target, audio_cache, duration) {
-            Ok(pending) => {
+            Ok(mut pending) => {
+                pending.previous_playing = self
+                    .current_video
+                    .as_ref()
+                    .is_some_and(|video| !video.is_paused() && !video.ended);
                 if let Some(video) = self.current_video.as_mut() {
                     video.pause();
                 }
@@ -1364,13 +1547,19 @@ impl PhotoRoulette {
             self.auto_deal_deadline = None;
             return;
         };
+        if self.show_ffmpeg_dialog || self.show_options_dialog || self.show_shortcuts_dialog {
+            // Freeze the countdown while a dialog/drawer is open instead of
+            // letting it expire and dealing immediately when it closes.
+            if let Some(deadline) = self.auto_deal_deadline.as_mut() {
+                let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.25);
+                *deadline += Duration::from_secs_f32(dt);
+            }
+            return;
+        }
         if self.smoke_test.is_some()
             || self.scan.is_some()
             || self.pending.is_some()
             || self.pending_video.is_some()
-            || self.show_ffmpeg_dialog
-            || self.show_options_dialog
-            || self.show_shortcuts_dialog
             || self.library.is_empty()
             || self.current_path().is_none()
         {
@@ -1471,7 +1660,12 @@ impl PhotoRoulette {
             self.show_options_dialog = false;
             self.reset_round_armed = false;
             self.show_ffmpeg_dialog = false;
+            self.pending_ffmpeg_roots = None;
             self.show_shortcuts_dialog = false;
+            return;
+        }
+        if escape && ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             return;
         }
 
@@ -1581,7 +1775,11 @@ impl PhotoRoulette {
                 && !video.scrubbing
             {
                 let delta = if seek_left { -5.0 } else { 5.0 };
-                self.seek_video(ctx, video.elapsed() + delta);
+                let base = self
+                    .pending_video
+                    .as_ref()
+                    .map_or_else(|| video.elapsed(), |pending| pending.start_offset);
+                self.seek_video(ctx, base + delta);
             } else if self.current_video.is_none() && self.scan.is_none() {
                 if seek_left {
                     self.previous(ctx);
@@ -1686,70 +1884,74 @@ impl PhotoRoulette {
                 top: 14,
                 bottom: 8,
             }))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let left_max = (ui.available_width() - 320.0).max(200.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(left_max, 34.0),
-                        Layout::left_to_right(Align::BOTTOM),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(
-                                RichText::new("PHOTO ")
-                                    .font(theme::display_font(theme::TYPE_DISPLAY_SM))
-                                    .color(TEXT)
-                                    .extra_letter_spacing(-0.3),
-                            );
-                            ui.label(
-                                RichText::new("ROULETTE")
-                                    .font(theme::display_font(theme::TYPE_DISPLAY_SM))
-                                    .color(ACCENT)
-                                    .extra_letter_spacing(-0.3),
-                            );
-                            if ui.available_width() > 150.0 {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("Deal the evidence.")
-                                        .font(theme::body_font(theme::TYPE_BODY))
-                                        .color(MUTED),
-                                );
-                            }
-                        },
+            .show(ui, |ui| self.top_bar_contents(ui, ctx));
+    }
+
+    fn top_bar_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let left_max = (ui.available_width() - 320.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                vec2(left_max, 34.0),
+                Layout::left_to_right(Align::BOTTOM),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        RichText::new("PHOTO ")
+                            .font(theme::display_font(theme::TYPE_DISPLAY_SM))
+                            .color(TEXT)
+                            .extra_letter_spacing(-0.3),
                     );
+                    ui.label(
+                        RichText::new("ROULETTE")
+                            .font(theme::display_font(theme::TYPE_DISPLAY_SM))
+                            .color(ACCENT)
+                            .extra_letter_spacing(-0.3),
+                    );
+                    if ui.available_width() > 150.0 {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Deal the evidence.")
+                                .font(theme::body_font(theme::TYPE_BODY))
+                                .color(MUTED),
+                        );
+                    }
+                },
+            );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let label = if self.library.is_empty() {
-                            "Import folder"
-                        } else {
-                            "Change folder"
-                        };
-                        let response = secondary_button(ui, label, vec2(124.0, 34.0));
-                        if response.clicked() {
-                            response.surrender_focus();
-                            self.open_import(ctx);
-                        }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let label = if self.library.is_empty() {
+                    "Import folder"
+                } else {
+                    "Change folder"
+                };
+                let response = secondary_button(ui, label, vec2(124.0, 34.0));
+                if response.clicked() {
+                    response.surrender_focus();
+                    self.open_import(ctx);
+                }
 
-                        if !self.library.is_empty() {
-                            let add_btn = secondary_button(ui, "+ Add", vec2(68.0, 34.0))
-                                .on_hover_text("Add another folder to mix into this deck");
-                            if add_btn.clicked() {
-                                add_btn.surrender_focus();
-                                self.open_add_folder(ctx);
-                            }
-                        }
+                if !self.library.is_empty() {
+                    let add_btn = secondary_button(ui, "+ Add", vec2(68.0, 34.0))
+                        .on_hover_text("Add another folder to mix into this deck");
+                    if add_btn.clicked() {
+                        add_btn.surrender_focus();
+                        self.open_add_folder(ctx);
+                    }
+                }
 
-                        let opts = options_pill_button(ui, self.show_options_dialog);
-                        if opts.clicked() {
-                            opts.surrender_focus();
-                            self.show_options_dialog = !self.show_options_dialog;
-                            if !self.show_options_dialog {
-                                self.reset_round_armed = false;
-                            }
-                        }
-                    });
-                });
+                let opts = options_pill_button(ui, self.show_options_dialog);
+                if opts.clicked() {
+                    opts.surrender_focus();
+                    self.show_options_dialog = !self.show_options_dialog;
+                    if self.show_options_dialog {
+                        self.refresh_recent_folders();
+                    } else {
+                        self.reset_round_armed = false;
+                    }
+                }
             });
+        });
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1762,52 +1964,92 @@ impl PhotoRoulette {
                 top: 8,
                 bottom: 14,
             }))
-            .show(ui, |ui| {
-                self.draw_status_row(ui, ctx);
-                ui.add_space(10.0);
+            .show(ui, |ui| self.bottom_bar_contents(ui, ctx));
+    }
 
-                ui.vertical_centered(|ui| {
-                    let enabled = self.scan.is_none()
-                        && self.pending.is_none()
-                        && self.pending_video.is_none();
-                    let can_go_back = self.history.can_go_back();
-                    let label = self.primary_label();
-                    let key_hint = (enabled && !self.library.is_empty()).then_some("Space");
-                    let back_w = 104.0;
-                    let gap = ui.spacing().item_spacing.x;
-                    let primary_w = (ui.available_width() - back_w - gap).clamp(240.0, 390.0);
+    fn bottom_bar_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.draw_status_row(ui, ctx);
+        ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        let row_width = back_w + gap + primary_w;
-                        ui.add_space(((ui.available_width() - row_width) * 0.5).max(0.0));
-                        let back = ui.add_enabled_ui(can_go_back, |ui| {
-                            secondary_button(ui, "‹ Back", vec2(back_w, 52.0))
-                        });
-                        if back.inner.clicked() {
-                            back.inner.surrender_focus();
-                            self.previous(ctx);
-                        }
-                        let response = primary_button_with_hint(
-                            ui,
-                            label,
-                            key_hint,
-                            vec2(primary_w, 52.0),
-                            enabled,
-                        );
-                        if response.clicked() {
-                            response.surrender_focus();
-                            self.deal(ctx);
-                        }
-                    });
+        ui.vertical_centered(|ui| {
+            let enabled =
+                self.scan.is_none() && self.pending.is_none() && self.pending_video.is_none();
+            let can_go_back = self.history.can_go_back();
+            let label = self.primary_label();
+            let key_hint = (enabled && !self.library.is_empty()).then_some("Space");
+            let back_w = 104.0;
+            let gap = ui.spacing().item_spacing.x;
+            let primary_w = (ui.available_width() - back_w - gap).clamp(240.0, 390.0);
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(self.hint_text())
-                            .font(theme::body_font(12.0))
-                            .color(MUTED),
-                    );
+            ui.horizontal(|ui| {
+                let row_width = back_w + gap + primary_w;
+                ui.add_space(((ui.available_width() - row_width) * 0.5).max(0.0));
+                let back = ui.add_enabled_ui(can_go_back, |ui| {
+                    secondary_button(ui, "‹ Back", vec2(back_w, 52.0))
                 });
+                if back.inner.clicked() {
+                    back.inner.surrender_focus();
+                    self.previous(ctx);
+                }
+                let response =
+                    primary_button_with_hint(ui, label, key_hint, vec2(primary_w, 52.0), enabled);
+                if response.clicked() {
+                    response.surrender_focus();
+                    self.deal(ctx);
+                }
             });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(self.hint_text())
+                    .font(theme::body_font(theme::TYPE_UI))
+                    .color(MUTED),
+            );
+        });
+    }
+
+    /// Fullscreen chrome rendered as floating overlays so it can fade smoothly
+    /// instead of snapping the stage layout.
+    fn floating_chrome(&mut self, ctx: &egui::Context, alpha: f32) {
+        let screen = ctx.content_rect();
+        let mut rects = Vec::new();
+        let top_response = egui::Area::new(egui::Id::unique("fullscreen-top-chrome"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
+                ui.set_width(screen.width());
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 14,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| self.top_bar_contents(ui, ctx));
+            });
+        rects.push(top_response.response.rect);
+        let bottom_response = egui::Area::new(egui::Id::unique("fullscreen-bottom-chrome"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::LEFT_BOTTOM, vec2(0.0, 0.0))
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
+                ui.set_width(screen.width());
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 8,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| self.bottom_bar_contents(ui, ctx));
+            });
+        rects.push(bottom_response.response.rect);
+        self.chrome_block_rects = rects;
     }
 
     fn draw_status_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1863,26 +2105,41 @@ impl PhotoRoulette {
                             );
                         }
                     }
-                    if wide && self.settings.media_filter != MediaFilter::All {
-                        ui.label(
-                            RichText::new(format!("· {}", self.settings.media_filter.label()))
-                                .font(theme::bold_font(theme::TYPE_BADGE))
-                                .color(MUTED),
-                        );
+
+                    let mut extras: Vec<String> = Vec::new();
+                    if self.settings.media_filter != MediaFilter::All {
+                        extras.push(self.settings.media_filter.label().to_owned());
                     }
-                    if wide && self.last_roots.len() > 1 {
-                        ui.label(
-                            RichText::new(format!("· {} folders", self.last_roots.len()))
-                                .font(theme::bold_font(theme::TYPE_BADGE))
-                                .color(MUTED),
-                        );
+                    if self.last_roots.len() > 1 {
+                        extras.push(if self.last_roots.len() == 2 {
+                            "2 folders".to_owned()
+                        } else {
+                            format!("{} folders", self.last_roots.len())
+                        });
                     }
-                    if wide && let Some(secs) = self.settings.auto_deal_secs {
+                    if let Some(secs) = self.settings.auto_deal_secs {
+                        extras.push(format!("Auto {secs}s"));
+                    }
+                    if wide {
+                        for extra in &extras {
+                            ui.label(
+                                RichText::new(format!("· {extra}"))
+                                    .font(theme::bold_font(theme::TYPE_BADGE))
+                                    .color(MUTED),
+                            );
+                        }
+                    } else if !extras.is_empty() {
+                        let summary = extras.join(" · ");
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, ACCENT);
                         ui.label(
-                            RichText::new(format!("· Auto {secs}s"))
+                            RichText::new(summary.clone())
                                 .font(theme::bold_font(theme::TYPE_BADGE))
                                 .color(MUTED),
-                        );
+                        )
+                        .on_hover_text(summary);
+                        let _ = dot_resp;
                     }
                 }
                 None => {
@@ -1897,23 +2154,37 @@ impl PhotoRoulette {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-                let fullscreen_label = if fullscreen {
-                    "Exit full screen"
-                } else if wide {
-                    "Full screen"
+                let fs_text = if wide {
+                    Some(if fullscreen {
+                        "Exit full screen"
+                    } else {
+                        "Full screen"
+                    })
                 } else {
-                    "⛶"
+                    None
                 };
-                let fullscreen_response =
-                    ghost_button(ui, fullscreen_label).on_hover_text("Toggle fullscreen (F)");
+                let fs_size = if wide {
+                    vec2(if fullscreen { 126.0 } else { 108.0 }, 28.0)
+                } else {
+                    vec2(28.0, 28.0)
+                };
+                let fullscreen_response = icon_ghost_button(
+                    ui,
+                    IconKind::Fullscreen(fullscreen),
+                    fs_text,
+                    fullscreen,
+                    "Toggle fullscreen (F)",
+                    fs_size,
+                )
+                .on_hover_text("Toggle fullscreen (F)");
                 if fullscreen_response.clicked() {
                     fullscreen_response.surrender_focus();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 }
 
                 if self.current_path().is_some() {
-                    let skip_btn =
-                        ghost_button(ui, "Skip").on_hover_text("Skip for this session (X)");
+                    let skip_btn = widgets::ghost_button(ui, "Skip")
+                        .on_hover_text("Skip for this session (X)");
                     if skip_btn.clicked() {
                         skip_btn.surrender_focus();
                         self.exclude_current(ctx);
@@ -1937,6 +2208,9 @@ impl PhotoRoulette {
                     if slider.drag_stopped() || slider.clicked() || slider.lost_focus() {
                         self.settings.save();
                     }
+                    if slider.drag_stopped() || slider.clicked() {
+                        slider.surrender_focus();
+                    }
                     slider.on_hover_text("Volume (M to mute)");
                     ui.label(
                         RichText::new("VOL")
@@ -1946,13 +2220,21 @@ impl PhotoRoulette {
                     );
                 });
 
-                let names_label = if self.settings.show_filenames {
-                    "☑ File names"
+                let names_text = if wide { "File names" } else { "Names" };
+                let names_size = if wide {
+                    vec2(108.0, 28.0)
                 } else {
-                    "☐ File names"
+                    vec2(72.0, 28.0)
                 };
-                let names_btn =
-                    ghost_button(ui, names_label).on_hover_text("Toggle filename overlay");
+                let names_btn = icon_ghost_button(
+                    ui,
+                    IconKind::Checkbox(self.settings.show_filenames),
+                    Some(names_text),
+                    self.settings.show_filenames,
+                    "Toggle filename overlay",
+                    names_size,
+                )
+                .on_hover_text("Toggle filename overlay");
                 if names_btn.clicked() {
                     names_btn.surrender_focus();
                     self.settings.show_filenames = !self.settings.show_filenames;
@@ -2003,8 +2285,14 @@ impl PhotoRoulette {
             }
         } else if self.round.as_ref().is_some_and(Round::is_complete) {
             "Every item got its moment · Start a new round for a fresh shuffle"
-        } else {
+        } else if self
+            .current
+            .as_ref()
+            .is_some_and(|photo| photo.animation.is_some())
+        {
             "Space / → next · ← back · P pause · F full screen · ? shortcuts"
+        } else {
+            "Space / → next · ← back · F full screen · ? shortcuts"
         }
     }
 
@@ -2043,7 +2331,10 @@ impl PhotoRoulette {
             self.last_pointer_activity = Instant::now();
         }
 
-        let in_edge_zone = pointer_pos.is_some_and(|p| p.y < 68.0 || p.y > screen.bottom() - 120.0);
+        let on_chrome = pointer_pos
+            .is_some_and(|p| self.chrome_block_rects.iter().any(|rect| rect.contains(p)));
+        let in_edge_zone =
+            on_chrome || pointer_pos.is_some_and(|p| p.y < 68.0 || p.y > screen.bottom() - 140.0);
         let force_show = self.library.is_empty()
             || self.scan.is_some()
             || self.pending.is_some()
@@ -2084,6 +2375,16 @@ impl PhotoRoulette {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG).inner_margin(margin))
             .show(ui, |ui| {
+                let modal_open = self.show_options_dialog
+                    || self.show_ffmpeg_dialog
+                    || self.show_shortcuts_dialog;
+                let pointer_on_chrome = ctx
+                    .input(|input| input.pointer.interact_pos())
+                    .is_some_and(|pointer| {
+                        self.chrome_block_rects
+                            .iter()
+                            .any(|rect| rect.contains(pointer))
+                    });
                 // Dedicated Auto-Deal countdown strip placed strictly ABOVE the stage card
                 // so it never overlaps media, corner marks, filename chips, or toast pills.
                 if let Some(secs) = self.settings.auto_deal_secs
@@ -2123,14 +2424,22 @@ impl PhotoRoulette {
                     ui.add_space(6.0);
                 }
 
-                let (card, stage_resp) =
-                    ui.allocate_exact_size(ui.available_size(), Sense::click());
+                let stage_sense = if modal_open {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
+                let (card, stage_resp) = ui.allocate_exact_size(ui.available_size(), stage_sense);
                 if card.height() < 120.0 {
                     return;
                 }
 
                 // Double-click photo or empty stage to toggle fullscreen (skip on video so clicks play/pause cleanly).
-                if self.current_video.is_none() && stage_resp.double_clicked() {
+                if !modal_open
+                    && !pointer_on_chrome
+                    && self.current_video.is_none()
+                    && stage_resp.double_clicked()
+                {
                     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 }
@@ -2171,29 +2480,36 @@ impl PhotoRoulette {
                     let time = ctx.input(|input| input.time) as f32;
                     let found = scan.found.load(Ordering::Relaxed);
                     let elapsed = scan.started.elapsed().as_secs_f32();
-                    draw_scanning(&painter, card, found, elapsed, time);
+                    draw_scanning(
+                        &painter,
+                        card,
+                        found,
+                        elapsed,
+                        time,
+                        self.settings.reduce_motion,
+                    );
                     let cancel_rect = egui::Rect::from_center_size(
                         pos2(card.center().x, card.center().y + 94.0),
                         vec2(140.0, 36.0),
                     );
-                    let cancel = ui.put(
-                        cancel_rect,
-                        egui::Button::new(
-                            RichText::new("Cancel")
-                                .font(theme::bold_font(12.0))
-                                .color(TEXT),
-                        )
-                        .fill(CARD_BACK)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(CornerRadius::same(10)),
-                    );
-                    if cancel.clicked() {
+                    let cancel = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(cancel_rect), |ui| {
+                            secondary_button(ui, "Cancel", cancel_rect.size())
+                        })
+                        .inner;
+                    if !modal_open && cancel.clicked() {
                         cancel.surrender_focus();
                         self.cancel_scan(ctx);
                     }
                 } else if self.pending.is_some() || (self.pending_video.is_some() && !buffering) {
                     let time = ctx.input(|input| input.time) as f32;
-                    draw_loading(&painter, card, time, self.pending_video.is_some());
+                    draw_loading(
+                        &painter,
+                        card,
+                        time,
+                        self.pending_video.is_some(),
+                        self.settings.reduce_motion,
+                    );
                 } else if let Some(video) = &self.current_video {
                     let badge = self.subfolder_badge(&video.path);
                     let action = draw_video(
@@ -2204,6 +2520,8 @@ impl PhotoRoulette {
                         MediaOverlayOpts {
                             show_filename: self.settings.show_filenames,
                             subfolder_label: badge.as_deref(),
+                            reduced_motion: self.settings.reduce_motion,
+                            interactive: !modal_open && !pointer_on_chrome,
                         },
                         buffering,
                         &self.restart_icon,
@@ -2244,6 +2562,8 @@ impl PhotoRoulette {
                         MediaOverlayOpts {
                             show_filename: self.settings.show_filenames,
                             subfolder_label: badge.as_deref(),
+                            reduced_motion: self.settings.reduce_motion,
+                            interactive: !modal_open,
                         },
                         ctx,
                     );
@@ -2259,10 +2579,8 @@ impl PhotoRoulette {
                         .filter(|path| loader::is_video_file(path))
                         .count();
                     let recent_dirs: Vec<PathBuf> = if self.library.is_empty() {
-                        self.settings
-                            .recent_folders
+                        self.existing_recent_folders
                             .iter()
-                            .filter(|path| path.is_dir())
                             .take(3)
                             .cloned()
                             .collect()
@@ -2294,34 +2612,10 @@ impl PhotoRoulette {
                                             .and_then(|name| name.to_str())
                                             .map(|name| theme::truncate_middle(name, 22))
                                             .unwrap_or_else(|| "Folder".to_owned());
-                                        let resp = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(label)
-                                                        .font(theme::body_font(12.0))
-                                                        .color(TEXT),
-                                                )
-                                                .fill(SURFACE)
-                                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                                .corner_radius(CornerRadius::same(99))
-                                                .min_size(vec2(0.0, 30.0)),
-                                            )
-                                            .on_hover_text(folder.display().to_string());
-                                        if resp.hovered() {
-                                            ui.painter().rect(
-                                                resp.rect,
-                                                CornerRadius::same(99),
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    PANEL_HOVER.r(),
-                                                    PANEL_HOVER.g(),
-                                                    PANEL_HOVER.b(),
-                                                    80,
-                                                ),
-                                                Stroke::new(1.0_f32, ACCENT),
-                                                StrokeKind::Inside,
-                                            );
-                                        }
-                                        if resp.clicked() {
+                                        let resp = recent_chip_button(ui, &label)
+                                            .on_hover_text(platform::display_path(folder));
+                                        if !modal_open && resp.clicked() {
+                                            resp.surrender_focus();
                                             picked_folder = Some(folder.clone());
                                         }
                                     }
@@ -2360,13 +2654,19 @@ impl PhotoRoulette {
                 FfmpegDialogAction::None => {}
                 FfmpegDialogAction::Close => {
                     self.show_ffmpeg_dialog = false;
+                    self.pending_ffmpeg_roots = None;
                 }
                 FfmpegDialogAction::Configured(path) => {
                     video::set_custom_ffmpeg(Some(path.clone()));
                     self.settings.ffmpeg_path = Some(path);
                     self.settings.save();
                     self.show_ffmpeg_dialog = false;
-                    let roots = self.last_roots.clone();
+                    self.ffmpeg_available = video::is_available();
+                    let roots = self
+                        .pending_ffmpeg_roots
+                        .take()
+                        .filter(|roots| !roots.is_empty())
+                        .unwrap_or_else(|| self.last_roots.clone());
                     if !roots.is_empty() {
                         self.start_scan(roots, ctx);
                     }
@@ -2384,12 +2684,16 @@ impl PhotoRoulette {
         let has_current = self.current_path().is_some();
         let current_is_photo = self.current.is_some();
         let has_round = self.round.is_some();
+        let reduced_motion = self.settings.reduce_motion;
         match dialogs::draw_options_drawer(
             ctx,
             self.show_options_dialog,
             &mut self.reset_round_armed,
             &mut self.settings,
             &self.last_roots,
+            &self.existing_recent_folders,
+            self.ffmpeg_available,
+            reduced_motion,
             has_current,
             current_is_photo,
             has_round,
@@ -2421,6 +2725,16 @@ impl PhotoRoulette {
                 self.show_options_dialog = false;
                 self.reset_round_armed = false;
                 self.open_add_folder(ctx);
+            }
+            OptionsAction::RescanFolder => {
+                self.show_options_dialog = false;
+                self.reset_round_armed = false;
+                let roots = self.last_roots.clone();
+                if roots.is_empty() {
+                    self.notify(ctx, NoticeKind::Info, "No folder to rescan yet.".to_owned());
+                } else {
+                    self.start_scan(roots, ctx);
+                }
             }
             OptionsAction::RemoveFolder(folder) => {
                 self.show_options_dialog = false;
@@ -2465,8 +2779,18 @@ impl eframe::App for PhotoRoulette {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
         self.poll_preload();
+        self.poll_copy(&ctx);
         self.poll_image_load(&ctx);
         self.poll_video_load(&ctx);
+        if self.deal_after_failure
+            && self.pending.is_none()
+            && self.pending_video.is_none()
+            && self.scan.is_none()
+            && !self.library.is_empty()
+        {
+            self.deal_after_failure = false;
+            self.deal_next(&ctx);
+        }
         self.maybe_start_preload();
         self.update_current_media(&ctx);
         self.update_auto_deal(&ctx);
@@ -2474,11 +2798,36 @@ impl eframe::App for PhotoRoulette {
         self.handle_input(&ctx);
 
         let show_chrome = self.update_fullscreen_chrome(&ctx);
-        if show_chrome {
-            self.top_bar(ui, &ctx);
-            self.bottom_bar(ui, &ctx);
+        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        if !fullscreen {
+            self.chrome_block_rects.clear();
+            if show_chrome {
+                self.top_bar(ui, &ctx);
+                self.bottom_bar(ui, &ctx);
+            }
+            self.stage(ui, &ctx, false);
+        } else {
+            let modal_open =
+                self.show_options_dialog || self.show_ffmpeg_dialog || self.show_shortcuts_dialog;
+            let chrome_alpha = if self.settings.reduce_motion {
+                if show_chrome { 1.0 } else { 0.0 }
+            } else {
+                ctx.animate_bool_with_time(egui::Id::unique("fullscreen-chrome"), show_chrome, 0.18)
+            };
+            self.stage(ui, &ctx, true);
+            if modal_open {
+                self.chrome_block_rects.clear();
+            } else if chrome_alpha > 0.002 {
+                self.floating_chrome(&ctx, chrome_alpha);
+                if chrome_alpha < 0.998 {
+                    ctx.request_repaint();
+                }
+            } else if show_chrome {
+                ctx.request_repaint();
+            } else {
+                self.chrome_block_rects.clear();
+            }
         }
-        self.stage(ui, &ctx, !show_chrome);
         dialogs::draw_drop_overlay(&ctx);
         self.render_dialogs(&ctx);
         self.smoke_test_tick(&ctx);
@@ -2491,6 +2840,21 @@ impl eframe::App for PhotoRoulette {
             }
             self.persist_session();
         }
+        if let Some(video) = self.current_video.as_ref() {
+            video.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(video) = self.pending_video.as_ref() {
+            video.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(scan) = self.scan.take() {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_video = None;
+        self.pending = None;
+        self.current_video = None;
+        self.current = None;
+        video::shutdown_all();
+        loader::cleanup_temp_files();
     }
 }
 
@@ -2533,7 +2897,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([860.0, 640.0])
         .with_icon(app_icon());
     if !smoke_test {
-        if let Some([x, y]) = settings.window_pos {
+        let window_size = settings.window_size.unwrap_or([1000.0, 780.0]);
+        if let Some([x, y]) = settings.window_pos
+            && platform::window_rect_visible([x, y], window_size)
+        {
             viewport = viewport.with_position(pos2(x, y));
         }
         if settings.window_maximized {
@@ -2543,6 +2910,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 

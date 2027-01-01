@@ -42,6 +42,13 @@ impl History {
         self.paths.get(next).cloned().map(|path| (next, path))
     }
 
+    /// Item at the current cursor, used after removing the shown item while
+    /// stepped back in history.
+    pub fn current(&self) -> Option<(usize, PathBuf)> {
+        let pos = self.pos?;
+        self.paths.get(pos).cloned().map(|path| (pos, path))
+    }
+
     pub fn set_pos(&mut self, pos: usize) -> bool {
         if pos < self.paths.len() {
             self.pos = Some(pos);
@@ -147,6 +154,21 @@ mod tests {
         assert_eq!(history.len(), 0);
         assert!(!history.can_go_back());
         assert!(history.next().is_none());
+    }
+
+    #[test]
+    fn removing_current_while_stepped_back_points_at_next_forward_item() {
+        let mut history = History::default();
+        history.record(path("a"));
+        history.record(path("b"));
+        history.record(path("c"));
+        history.record(path("d"));
+        assert!(history.set_pos(1));
+        history.remove(&path("b"));
+        let (pos, current) = history.current().expect("current after removal");
+        assert_eq!(current, path("c"));
+        assert_eq!(pos, 1);
+        assert_eq!(history.next().map(|(_, p)| p), Some(path("d")));
     }
 
     #[test]

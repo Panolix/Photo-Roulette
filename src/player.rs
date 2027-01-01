@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, pos2,
 use crate::loader::{AnimationFrame, LoadedPhoto};
 use crate::theme::{self, ACCENT, ACCENT_HOVER, TEXT};
 use crate::video::{self, TempAudio};
-use crate::widgets::format_duration;
+use crate::widgets::{format_duration, paint_focus_ring};
 
 const REVEAL_SECONDS: f32 = 0.24;
 
@@ -26,6 +26,8 @@ pub(crate) enum VideoAction {
 pub(crate) struct MediaOverlayOpts<'a> {
     pub(crate) show_filename: bool,
     pub(crate) subfolder_label: Option<&'a str>,
+    pub(crate) reduced_motion: bool,
+    pub(crate) interactive: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -70,7 +72,7 @@ impl AnimationState {
         }
     }
 
-    pub(crate) fn current_image(&self) -> Option<&egui::ColorImage> {
+    pub(crate) fn current_image(&self) -> Option<&Arc<egui::ColorImage>> {
         self.frames.get(self.index).map(|frame| &frame.image)
     }
 
@@ -82,7 +84,7 @@ impl AnimationState {
         if now >= self.next_frame_at {
             self.index = (self.index + 1) % self.frames.len();
             let frame = &self.frames[self.index];
-            texture.set(frame.image.clone(), egui::TextureOptions::LINEAR);
+            texture.set(Arc::clone(&frame.image), egui::TextureOptions::LINEAR);
             self.next_frame_at = now + frame.delay;
         }
         let remaining = self.next_frame_at.saturating_duration_since(now);
@@ -124,7 +126,7 @@ impl CurrentPhoto {
         self.animation
             .as_ref()
             .and_then(AnimationState::current_image)
-            .cloned()
+            .map(|image| image.as_ref().clone())
     }
 }
 
@@ -134,6 +136,7 @@ pub(crate) struct PendingLoad {
     pub(crate) started: Instant,
     pub(crate) result: Option<Result<LoadedPhoto, String>>,
     pub(crate) intent: LoadIntent,
+    pub(crate) previous_playing: bool,
 }
 
 pub(crate) struct PendingVideo {
@@ -147,6 +150,7 @@ pub(crate) struct PendingVideo {
     pub(crate) ended: bool,
     pub(crate) intent: LoadIntent,
     pub(crate) start_offset: f64,
+    pub(crate) previous_playing: bool,
 }
 
 impl PendingVideo {
@@ -169,6 +173,7 @@ impl PendingVideo {
             ended: false,
             intent,
             start_offset,
+            previous_playing: false,
         })
     }
 }
@@ -186,7 +191,9 @@ pub(crate) struct CurrentVideo {
     pub(crate) rx: Receiver<video::VideoMessage>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) started_at: Instant,
+    pub(crate) revealed_at: Option<Instant>,
     pub(crate) next_frame_due: Instant,
+    pub(crate) drop_frames: u32,
     pub(crate) base_offset: f64,
     pub(crate) ended: bool,
     pub(crate) paused_at: Option<Instant>,
@@ -214,7 +221,7 @@ impl CurrentVideo {
         let target_due = if let Some(audio) = &self.audio {
             let audio_elapsed = audio.position().as_secs_f64();
             let wall_elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
-            let effective = if audio_elapsed > 0.01 {
+            let effective = if !audio.is_empty() && audio_elapsed > 0.01 {
                 audio_elapsed
             } else {
                 wall_elapsed
@@ -224,17 +231,29 @@ impl CurrentVideo {
             now
         };
 
-        // Clamp catch-up so a temporary stall drops stale frames cleanly without
-        // letting `next_frame_due` lag far behind wall clock.
-        if target_due > self.next_frame_due + Duration::from_millis(250) {
+        // When playback falls significantly behind (seek, resize, or CPU hiccup),
+        // discard stale decoded frames instead of sliding the presentation clock
+        // forward and leaving video permanently delayed behind audio.
+        let behind = target_due.saturating_duration_since(self.next_frame_due);
+        if behind > Duration::from_millis(250) {
+            let frames = (behind.as_secs_f64() / frame_duration.as_secs_f64()).ceil() as u32;
+            self.drop_frames = self.drop_frames.saturating_add(frames);
             self.next_frame_due = target_due;
         }
 
-        while target_due >= self.next_frame_due {
+        loop {
+            let dropping = self.drop_frames > 0;
+            if !dropping && target_due < self.next_frame_due {
+                break;
+            }
             match self.rx.try_recv() {
                 Ok(video::VideoMessage::Frame(image)) => {
-                    newest_frame = Some(image);
-                    self.next_frame_due += frame_duration;
+                    if self.drop_frames > 0 {
+                        self.drop_frames -= 1;
+                    } else {
+                        newest_frame = Some(image);
+                        self.next_frame_due += frame_duration;
+                    }
                 }
                 Ok(video::VideoMessage::End) => {
                     self.ended = true;
@@ -395,23 +414,69 @@ fn draw_media_card(
     Some((rect, reveal))
 }
 
+fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let width_of = |candidate: &str| {
+        painter
+            .layout_no_wrap(candidate.to_owned(), font.clone(), TEXT)
+            .size()
+            .x
+    };
+    if width_of(text) <= max_width {
+        return text.to_owned();
+    }
+    let count = text.chars().count();
+    let mut low = 1usize;
+    let mut high = count;
+    let mut best = String::from("…");
+    while low <= high {
+        let mid = (low + high) / 2;
+        let candidate = if mid >= 6 {
+            theme::truncate_middle(text, mid)
+        } else {
+            "…".to_owned()
+        };
+        if width_of(&candidate) <= max_width {
+            best = candidate;
+            low = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    best
+}
+
 fn draw_filename_chip(
     painter: &egui::Painter,
     rect: egui::Rect,
     path: &std::path::Path,
     fallback: &str,
     bottom_inset: f32,
+    max_width: Option<f32>,
 ) {
     if rect.height() <= 90.0 || rect.width() <= 170.0 {
+        return;
+    }
+    let available = max_width.unwrap_or(rect.width() - 24.0) - 18.0;
+    if available < 30.0 {
         return;
     }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(fallback);
-    let max_chars = (rect.width() / 7.5).clamp(10.0, 48.0) as usize;
-    let name = theme::truncate_middle(name, max_chars);
-    let galley = painter.layout_no_wrap(name, theme::body_font(theme::TYPE_BADGE), TEXT);
+    let font = theme::body_font(theme::TYPE_BADGE);
+    let name = truncate_to_width(painter, name, font.clone(), available);
+    let galley = painter.layout_no_wrap(name, font, TEXT);
     let chip = egui::Rect::from_min_size(
         rect.left_bottom() + vec2(12.0, -galley.size().y - bottom_inset),
         vec2(galley.size().x + 18.0, 24.0),
@@ -419,7 +484,12 @@ fn draw_filename_chip(
     painter.rect(
         chip,
         CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(8, 8, 12, 205),
+        Color32::from_rgba_unmultiplied(
+            theme::OVERLAY_DARK.r(),
+            theme::OVERLAY_DARK.g(),
+            theme::OVERLAY_DARK.b(),
+            205,
+        ),
         Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
         StrokeKind::Inside,
     );
@@ -434,14 +504,23 @@ fn draw_subfolder_pill(painter: &egui::Painter, anchor: egui::Pos2, max_width: f
     if max_width < 60.0 || label.is_empty() {
         return;
     }
-    let max_chars = (max_width / 7.2).clamp(8.0, 32.0) as usize;
-    let display = theme::truncate_middle(label, max_chars);
-    let galley = painter.layout_no_wrap(display, theme::bold_font(theme::TYPE_BADGE), TEXT);
+    let available = max_width - 18.0;
+    let font = theme::bold_font(theme::TYPE_BADGE);
+    let display = truncate_to_width(painter, label, font.clone(), available);
+    if display.is_empty() {
+        return;
+    }
+    let galley = painter.layout_no_wrap(display, font, TEXT);
     let chip = egui::Rect::from_min_size(anchor, vec2(galley.size().x + 18.0, 24.0));
     painter.rect(
         chip,
         CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(8, 8, 12, 200),
+        Color32::from_rgba_unmultiplied(
+            theme::OVERLAY_DARK.r(),
+            theme::OVERLAY_DARK.g(),
+            theme::OVERLAY_DARK.b(),
+            200,
+        ),
         Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
         StrokeKind::Inside,
     );
@@ -452,6 +531,15 @@ fn draw_subfolder_pill(painter: &egui::Painter, anchor: egui::Pos2, max_width: f
     );
 }
 
+fn overlay_dark_alpha(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        theme::OVERLAY_DARK.r(),
+        theme::OVERLAY_DARK.g(),
+        theme::OVERLAY_DARK.b(),
+        alpha,
+    )
+}
+
 pub(crate) fn draw_photo(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -460,13 +548,13 @@ pub(crate) fn draw_photo(
     overlay: MediaOverlayOpts<'_>,
     ctx: &egui::Context,
 ) {
-    let Some((rect, reveal)) = draw_media_card(
-        ui,
-        painter,
-        card,
-        &current.texture,
-        current.revealed_at.elapsed().as_secs_f32(),
-    ) else {
+    let reveal_elapsed = if overlay.reduced_motion {
+        REVEAL_SECONDS
+    } else {
+        current.revealed_at.elapsed().as_secs_f32()
+    };
+    let Some((rect, reveal)) = draw_media_card(ui, painter, card, &current.texture, reveal_elapsed)
+    else {
         return;
     };
 
@@ -483,32 +571,38 @@ pub(crate) fn draw_photo(
 
     if current.is_animation_paused() && rect.height() > 90.0 {
         let galley = painter.layout_no_wrap(
-            "❚❚ Paused".to_owned(),
+            "Paused".to_owned(),
             theme::bold_font(theme::TYPE_BADGE),
             TEXT,
         );
-        let size = vec2(galley.size().x + 18.0, 24.0);
+        let size = vec2(galley.size().x + 36.0, 24.0);
         let pill =
             egui::Rect::from_min_size(pos2(rect.right() - 12.0 - size.x, rect.top() + 12.0), size);
         painter.rect(
             pill,
             CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(8, 8, 12, 210),
+            overlay_dark_alpha(210),
             Stroke::new(
                 1.0_f32,
                 Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 120),
             ),
             StrokeKind::Inside,
         );
+        theme::draw_pause_icon(
+            painter,
+            pos2(pill.left() + 14.0, pill.center().y),
+            10.0,
+            ACCENT,
+        );
         painter.galley(
-            pos2(pill.left() + 9.0, pill.center().y - galley.size().y * 0.5),
+            pos2(pill.left() + 26.0, pill.center().y - galley.size().y * 0.5),
             galley,
             TEXT,
         );
     }
 
     if overlay.show_filename {
-        draw_filename_chip(painter, rect, &current.path, "photo", 22.0);
+        draw_filename_chip(painter, rect, &current.path, "photo", 22.0, None);
     }
 
     if reveal < 1.0 {
@@ -525,13 +619,14 @@ pub(crate) fn draw_video(
     buffering: bool,
     restart_icon: &egui::TextureHandle,
 ) -> Option<VideoAction> {
-    let (rect, reveal) = draw_media_card(
-        ui,
-        painter,
-        card,
-        &video.texture,
-        video.started_at.elapsed().as_secs_f32(),
-    )?;
+    let reveal_elapsed = if overlay.reduced_motion {
+        REVEAL_SECONDS
+    } else {
+        video
+            .revealed_at
+            .map_or(REVEAL_SECONDS, |at| at.elapsed().as_secs_f32())
+    };
+    let (rect, reveal) = draw_media_card(ui, painter, card, &video.texture, reveal_elapsed)?;
 
     let duration = video.duration.filter(|duration| *duration > 0.0);
     let progress = if video.ended {
@@ -553,7 +648,7 @@ pub(crate) fn draw_video(
     painter.rect(
         pill,
         CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(8, 8, 12, 205),
+        overlay_dark_alpha(205),
         Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
         StrokeKind::Inside,
     );
@@ -582,20 +677,31 @@ pub(crate) fn draw_video(
         draw_subfolder_pill(painter, pos2(x, pill.top()), max_w, label);
     }
 
+    let track = egui::Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.bottom() - 11.0),
+        pos2(rect.right() - 14.0, rect.bottom() - 7.0),
+    );
+    let timeline_hit = egui::Rect::from_min_max(
+        pos2(rect.left() + 8.0, rect.bottom() - 28.0),
+        pos2(rect.right() - 8.0, rect.bottom() - 2.0),
+    );
+    let restart_rect = egui::Rect::from_center_size(
+        pos2(rect.right() - 28.0, rect.bottom() - 50.0),
+        vec2(34.0, 34.0),
+    );
+
     if buffering {
         let galley = painter.layout_no_wrap(
             "Buffering…".to_owned(),
             theme::bold_font(theme::TYPE_BADGE),
             ACCENT,
         );
-        let bubble = egui::Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + 24.0),
-            vec2(galley.size().x + 20.0, 24.0),
-        );
+        let bubble =
+            egui::Rect::from_center_size(rect.center(), vec2(galley.size().x + 20.0, 24.0));
         painter.rect(
             bubble,
             CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(8, 8, 12, 225),
+            overlay_dark_alpha(225),
             Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
             StrokeKind::Inside,
         );
@@ -610,26 +716,16 @@ pub(crate) fn draw_video(
         return None;
     }
 
-    let track = egui::Rect::from_min_max(
-        pos2(rect.left() + 14.0, rect.bottom() - 11.0),
-        pos2(rect.right() - 14.0, rect.bottom() - 7.0),
-    );
-    let timeline_hit = egui::Rect::from_min_max(
-        pos2(rect.left() + 8.0, rect.bottom() - 28.0),
-        pos2(rect.right() - 8.0, rect.bottom() - 2.0),
-    );
-    let restart_rect = egui::Rect::from_center_size(
-        pos2(rect.right() - 28.0, rect.bottom() - 50.0),
-        vec2(34.0, 34.0),
-    );
-
+    let interactive = overlay.interactive;
     let pointer_pos = ui.input(|input| input.pointer.interact_pos());
-    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
-    let primary_down = ui.input(|input| input.pointer.primary_down());
-    let primary_released = ui.input(|input| input.pointer.primary_released());
-    let timeline_hovered =
-        duration.is_some() && pointer_pos.is_some_and(|pointer| timeline_hit.contains(pointer));
-    let restart_hovered = pointer_pos.is_some_and(|pointer| restart_rect.contains(pointer));
+    let primary_pressed = interactive && ui.input(|input| input.pointer.primary_pressed());
+    let primary_down = interactive && ui.input(|input| input.pointer.primary_down());
+    let primary_released = interactive && ui.input(|input| input.pointer.primary_released());
+    let timeline_hovered = interactive
+        && duration.is_some()
+        && pointer_pos.is_some_and(|pointer| timeline_hit.contains(pointer));
+    let restart_hovered =
+        interactive && pointer_pos.is_some_and(|pointer| restart_rect.contains(pointer));
     let target_seconds = |pointer: egui::Pos2| {
         duration.map_or(0.0, |duration| {
             let fraction = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -637,14 +733,63 @@ pub(crate) fn draw_video(
         })
     };
 
-    let video_response = ui.interact(rect, ui.scope_id().with("video-toggle"), Sense::click());
+    let video_response = ui.interact(
+        rect,
+        ui.scope_id().with("video-toggle"),
+        if interactive {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let timeline_response = ui.interact(
+        timeline_hit,
+        ui.scope_id().with("video-timeline"),
+        if interactive && duration.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let restart_response = ui.interact(
+        restart_rect,
+        ui.scope_id().with("video-restart"),
+        if interactive {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let toggle_label = if video.ended {
+        "Replay video"
+    } else if video.is_paused() {
+        "Play video"
+    } else {
+        "Pause video"
+    };
+    video_response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, interactive, toggle_label));
+    timeline_response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            interactive && duration.is_some(),
+            progress as f64,
+            "Video timeline",
+        )
+    });
+    restart_response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, interactive, "Restart video")
+    });
+
     if timeline_hovered || video.scrubbing || video_response.hovered() || restart_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
     let mut action = None;
 
-    if primary_pressed && let Some(pointer) = pointer_pos {
+    if interactive
+        && primary_pressed
+        && let Some(pointer) = pointer_pos
+    {
         if duration.is_some() && timeline_hit.contains(pointer) {
             action = Some(VideoAction::BeginScrub(target_seconds(pointer)));
         } else if restart_rect.contains(pointer) {
@@ -653,6 +798,7 @@ pub(crate) fn draw_video(
     }
 
     if action.is_none()
+        && interactive
         && video.scrubbing
         && primary_down
         && let Some(pointer) = pointer_pos
@@ -660,8 +806,10 @@ pub(crate) fn draw_video(
         action = Some(VideoAction::UpdateScrub(target_seconds(pointer)));
     }
 
-    if video.scrubbing
-        && primary_released
+    if interactive
+        && action.is_none()
+        && video.scrubbing
+        && (primary_released || !primary_down)
         && let Some(target) = video
             .scrub_target
             .or_else(|| pointer_pos.map(target_seconds))
@@ -669,7 +817,33 @@ pub(crate) fn draw_video(
         action = Some(VideoAction::CommitScrub(target));
     }
 
-    if action.is_none()
+    if interactive && action.is_none() && restart_response.clicked() {
+        action = Some(VideoAction::Replay);
+    }
+
+    if interactive
+        && action.is_none()
+        && timeline_response.has_focus()
+        && let Some(duration) = duration
+    {
+        let step = ui.input(|input| {
+            if input.key_pressed(egui::Key::ArrowLeft) && input.modifiers.is_none() {
+                Some(-5.0)
+            } else if input.key_pressed(egui::Key::ArrowRight) && input.modifiers.is_none() {
+                Some(5.0)
+            } else {
+                None
+            }
+        });
+        if let Some(step) = step {
+            action = Some(VideoAction::CommitScrub(
+                (video.elapsed() + step).clamp(0.0, duration),
+            ));
+        }
+    }
+
+    if interactive
+        && action.is_none()
         && video_response.clicked()
         && !timeline_hovered
         && !restart_hovered
@@ -701,7 +875,7 @@ pub(crate) fn draw_video(
 
     if let Some(duration) = duration {
         let knob_x = track.left() + track.width() * display_progress;
-        let knob_radius = if timeline_hovered || video.scrubbing {
+        let knob_radius = if timeline_hovered || video.scrubbing || timeline_response.has_focus() {
             6.0
         } else {
             4.0
@@ -713,7 +887,7 @@ pub(crate) fn draw_video(
             Stroke::new(1.0_f32, Color32::from_white_alpha(170)),
         );
 
-        if timeline_hovered || video.scrubbing {
+        if timeline_hovered || video.scrubbing || timeline_response.has_focus() {
             let label = format!(
                 "{} / {}",
                 format_duration(display_target),
@@ -730,7 +904,7 @@ pub(crate) fn draw_video(
             painter.rect(
                 bubble,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(8, 8, 12, 220),
+                overlay_dark_alpha(220),
                 Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
                 StrokeKind::Inside,
             );
@@ -738,71 +912,83 @@ pub(crate) fn draw_video(
         }
     }
 
-    if overlay.show_filename {
-        draw_filename_chip(painter, rect, &video.path, "video", 36.0);
+    if timeline_response.has_focus() {
+        paint_focus_ring(painter, timeline_hit, CornerRadius::same(7), true);
+    }
+
+    if overlay.show_filename
+        && !timeline_hovered
+        && !video.scrubbing
+        && !timeline_response.has_focus()
+    {
+        let max_width = Some((restart_rect.left() - rect.left() - 20.0).max(0.0));
+        draw_filename_chip(painter, rect, &video.path, "video", 36.0, max_width);
     }
 
     // Restart button. No outer ring: the circular arrow is the whole icon.
     let restart_bg = if restart_hovered {
-        Color32::from_rgba_unmultiplied(8, 8, 12, 220)
+        overlay_dark_alpha(220)
     } else {
-        Color32::from_rgba_unmultiplied(8, 8, 12, 130)
+        overlay_dark_alpha(130)
     };
     painter.circle_filled(restart_rect.center(), 17.0, restart_bg);
     painter.image(
         restart_icon.id(),
         egui::Rect::from_center_size(restart_rect.center(), vec2(22.0, 22.0)),
         egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        if restart_hovered { ACCENT_HOVER } else { TEXT },
+        if restart_hovered || restart_response.has_focus() {
+            ACCENT_HOVER
+        } else {
+            TEXT
+        },
     );
+    if restart_response.has_focus() {
+        painter.circle_stroke(restart_rect.center(), 20.0, Stroke::new(2.0_f32, ACCENT));
+    }
+
+    if video_response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(3.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0_f32, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
 
     // Play/pause button, centered on the video.
     if !video.scrubbing && (video.ended || video.is_paused() || video_response.hovered()) {
-        let overlay = egui::Rect::from_center_size(rect.center(), vec2(56.0, 56.0));
-        painter.circle_filled(overlay.center(), 28.0, Color32::from_black_alpha(145));
+        let overlay_center = egui::Rect::from_center_size(rect.center(), vec2(56.0, 56.0));
+        painter.circle_filled(
+            overlay_center.center(),
+            28.0,
+            Color32::from_black_alpha(145),
+        );
 
         if video.ended {
             painter.image(
                 restart_icon.id(),
-                egui::Rect::from_center_size(overlay.center(), vec2(30.0, 30.0)),
+                egui::Rect::from_center_size(overlay_center.center(), vec2(30.0, 30.0)),
                 egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 TEXT,
             );
         } else if video.is_paused() {
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    pos2(overlay.center().x - 8.0, overlay.center().y - 10.0),
-                    pos2(overlay.center().x - 8.0, overlay.center().y + 10.0),
-                    pos2(overlay.center().x + 8.0, overlay.center().y),
+                    pos2(
+                        overlay_center.center().x - 8.0,
+                        overlay_center.center().y - 10.0,
+                    ),
+                    pos2(
+                        overlay_center.center().x - 8.0,
+                        overlay_center.center().y + 10.0,
+                    ),
+                    pos2(overlay_center.center().x + 8.0, overlay_center.center().y),
                 ],
                 TEXT,
                 Stroke::NONE,
             ));
         } else {
-            let bar_width = 4.0;
-            let bar_height = 16.0;
-            let gap = 6.0;
-            let total_width = bar_width * 2.0 + gap;
-            let left = overlay.center().x - total_width * 0.5;
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    pos2(left, overlay.center().y - bar_height * 0.5),
-                    vec2(bar_width, bar_height),
-                ),
-                CornerRadius::same(1),
-                TEXT,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    pos2(
-                        left + bar_width + gap,
-                        overlay.center().y - bar_height * 0.5,
-                    ),
-                    vec2(bar_width, bar_height),
-                ),
-                CornerRadius::same(1),
-                TEXT,
-            );
+            theme::draw_pause_icon(painter, overlay_center.center(), 16.0, TEXT);
         }
     }
 
@@ -811,4 +997,98 @@ pub(crate) fn draw_video(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CurrentVideo;
+    use eframe::egui::{self, ColorImage};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    fn tiny_frame() -> ColorImage {
+        ColorImage::from_rgba_unmultiplied([1, 1], &[10, 20, 30, 255])
+    }
+
+    #[test]
+    fn stall_catch_up_drains_stale_frames_instead_of_delaying_playback() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("catch-up-test", tiny_frame(), egui::TextureOptions::LINEAR);
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        let mut video = CurrentVideo {
+            texture,
+            path: PathBuf::from("clip.mp4"),
+            duration: Some(10.0),
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started_at: now - Duration::from_secs(1),
+            revealed_at: None,
+            next_frame_due: now - Duration::from_secs(1),
+            drop_frames: 0,
+            base_offset: 0.0,
+            ended: false,
+            paused_at: None,
+            scrubbing: false,
+            scrub_target: None,
+            error: None,
+            audio: None,
+            audio_cache: None,
+        };
+        // 30 stale frames cover the one-second lag, plus one current frame.
+        for _ in 0..31 {
+            tx.send(crate::video::VideoMessage::Frame(tiny_frame()))
+                .unwrap();
+        }
+        video.update(&ctx);
+        assert_eq!(video.drop_frames, 0, "stale backlog should be consumed");
+        assert!(
+            video.rx.try_recv().is_err(),
+            "all buffered stale frames should have been drained"
+        );
+        assert!(
+            video.next_frame_due <= Instant::now() + Duration::from_millis(80),
+            "presentation clock should be realigned to now, not left behind"
+        );
+    }
+
+    #[test]
+    fn end_and_error_messages_survive_an_active_drop_budget() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("drop-end-test", tiny_frame(), egui::TextureOptions::LINEAR);
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        let mut video = CurrentVideo {
+            texture,
+            path: PathBuf::from("clip.mp4"),
+            duration: Some(10.0),
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started_at: now - Duration::from_secs(3),
+            revealed_at: None,
+            next_frame_due: now - Duration::from_secs(3),
+            drop_frames: 0,
+            base_offset: 0.0,
+            ended: false,
+            paused_at: None,
+            scrubbing: false,
+            scrub_target: None,
+            error: None,
+            audio: None,
+            audio_cache: None,
+        };
+        for _ in 0..4 {
+            tx.send(crate::video::VideoMessage::Frame(tiny_frame()))
+                .unwrap();
+        }
+        tx.send(crate::video::VideoMessage::Error("decoder stop".to_owned()))
+            .unwrap();
+        video.update(&ctx);
+        assert!(video.ended);
+        assert_eq!(video.error.as_deref(), Some("decoder stop"));
+        assert!(video.drop_frames > 0, "test should exercise drop mode");
+    }
 }
